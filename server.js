@@ -22,7 +22,7 @@ const STATE_ABBR = process.env.PRAYAS_STATE_ABBR || "ST";
 
 // ── Gemini AI ────────────────────────────────────────────────────────────────
 // Override with GOOGLE_GEMINI_MODEL env var if Google releases a newer model.
-const GEMINI_MODEL = process.env.GOOGLE_GEMINI_MODEL || "gemini-2.0-flash";
+const GEMINI_MODEL = process.env.GOOGLE_GEMINI_MODEL || "gemini-3.8-flash";
 
 // ── Email (Gmail SMTP via nodemailer) ────────────────────────────────────────
 // Set PRAYAS_GMAIL_USER and PRAYAS_GMAIL_APP_PASSWORD to enable email features.
