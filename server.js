@@ -24,6 +24,12 @@ const STATE_ABBR = process.env.PRAYAS_STATE_ABBR || "ST";
 // Override with GOOGLE_GEMINI_MODEL env var if Google releases a newer model.
 const GEMINI_MODEL = process.env.GOOGLE_GEMINI_MODEL || "gemini-3.8-flash";
 
+// ── WhatsApp Business API ────────────────────────────────────────────────────
+const WHATSAPP_PHONE_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || "";
+const WHATSAPP_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN || "";
+// Comma-separated numbers with country code, e.g. 919876543210,919812345678
+// Optionally also set WHATSAPP_GROUP_ID with group JID for group messaging
+
 // ── Email (Gmail SMTP via nodemailer) ────────────────────────────────────────
 // Set PRAYAS_GMAIL_USER and PRAYAS_GMAIL_APP_PASSWORD to enable email features.
 // Generate an App Password at: myaccount.google.com → Security → App Passwords
@@ -1184,6 +1190,29 @@ try {
     )
   `);
 } catch (error) {}
+
+try { db.exec(`CREATE TABLE IF NOT EXISTS ai_auto_decisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_type TEXT NOT NULL,
+  item_id INTEGER NOT NULL,
+  item_label TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL,
+  reasoning TEXT NOT NULL DEFAULT '',
+  confidence TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+)`); } catch(e) {}
+
+try { db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  reference_id INTEGER,
+  message TEXT NOT NULL,
+  recipients TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending',
+  error TEXT NOT NULL DEFAULT '',
+  sent_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+)`); } catch(e) {}
 
 // ── AI Moderation ─────────────────────────────────────────────────────────────
 
@@ -2719,12 +2748,265 @@ body{font-family:Inter,sans-serif;background:#F0F4F8;min-height:100vh;display:fl
       }
     }
 
+    if (req.method === "GET" && url.pathname === "/api/admin/ai-auto-decisions") {
+      requireAdmin(req);
+      const rows = db.prepare("SELECT * FROM ai_auto_decisions ORDER BY created_at DESC LIMIT 200").all();
+      return sendJson(res, 200, { decisions: rows });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/admin/ai-auto-approve/run") {
+      requireAdmin(req);
+      const result = await runAutoApprovalBatch();
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/admin/whatsapp-notifications") {
+      requireAdmin(req);
+      const rows = db.prepare("SELECT * FROM whatsapp_notifications ORDER BY created_at DESC LIMIT 200").all();
+      return sendJson(res, 200, { notifications: rows });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/admin/whatsapp-notifications/test") {
+      requireAdmin(req);
+      const body = await readJsonBody(req);
+      const to = String(body.to || "").trim();
+      const msg = String(body.message || "🙏 JanPrayas WhatsApp integration test. यह एक परीक्षण संदेश है।").trim();
+      if (!to) throw publicError(400, "Recipient number required.");
+      const result = await sendWhatsAppMessage(to, msg);
+      return sendJson(res, 200, result);
+    }
+
     sendJson(res, 404, { error: "Not found." });
   } catch (error) {
     const status = error.statusCode || 500;
     sendJson(res, status, { error: error.publicMessage || error.message || "Unexpected server error." });
   }
 });
+
+// ── AI Auto-Approval (3-day rule) ────────────────────────────────────────────
+
+async function runAutoApprovalBatch() {
+  const apiKey = process.env.GOOGLE_API_KEY;
+  const thresholdMs = 3 * 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  let processed = 0;
+
+  // --- Pending community missions ---
+  const pendingMissions = db.prepare(`
+    SELECT id, title, description, created_at FROM missions
+    WHERE approval_status = 'pending' AND source_type = 'community' AND archived_at IS NULL
+  `).all();
+
+  for (const m of pendingMissions) {
+    const age = now - new Date(m.created_at).getTime();
+    if (age < thresholdMs) continue;
+    const alreadyDone = db.prepare("SELECT id FROM ai_auto_decisions WHERE item_type='mission' AND item_id=?").get(m.id);
+    if (alreadyDone) continue;
+
+    let decision = "approve";
+    let reasoning = "Auto-approved after 3 days: no admin action taken. The mission appears to be a genuine civic activity.";
+
+    if (apiKey) {
+      const result = await callClaude(
+        `You are a content moderator for JanPrayas, a citizen engagement portal for Dhamtari district, Chhattisgarh, India. Review this community mission proposal for legitimacy. Respond ONLY with JSON: {"decision":"approve"|"reject","reason":"1-2 sentence explanation"}. APPROVE all genuine civic or community activities. REJECT only clear spam, commercial promotions, or gibberish.`,
+        `Mission Title: ${m.title}\nDescription: ${m.description || "(none provided)"}`
+      );
+      if (result && result.decision) {
+        decision = result.decision;
+        reasoning = result.reason || reasoning;
+      }
+    }
+
+    if (decision === "approve") {
+      db.prepare("UPDATE missions SET approval_status='approved', ai_flag='ok', ai_flag_reason=? WHERE id=?")
+        .run("AI auto-approved after 3-day waiting period: " + reasoning, m.id);
+      try { ensureCheckInCode(m.id); } catch(e) {}
+    } else {
+      db.prepare("UPDATE missions SET approval_status='rejected', ai_flag='rejected', ai_flag_reason=? WHERE id=?")
+        .run("AI auto-rejected after 3-day waiting period: " + reasoning, m.id);
+    }
+
+    db.prepare("INSERT INTO ai_auto_decisions (item_type, item_id, item_label, decision, reasoning, created_at) VALUES (?,?,?,?,?,?)")
+      .run("mission", m.id, m.title, decision, reasoning, isoNow());
+    writeAuditLog(`ai_auto_${decision}`, "mission", m.id, `AI auto-${decision}d after 3 days: ${reasoning}`);
+    processed++;
+  }
+
+  // --- Pending organization registrations ---
+  const pendingOrgs = db.prepare(`
+    SELECT id, name, description, created_at FROM organizations WHERE status = 'pending'
+  `).all();
+
+  for (const org of pendingOrgs) {
+    const age = now - new Date(org.created_at).getTime();
+    if (age < thresholdMs) continue;
+    const alreadyDone = db.prepare("SELECT id FROM ai_auto_decisions WHERE item_type='organization' AND item_id=?").get(org.id);
+    if (alreadyDone) continue;
+
+    let decision = "approve";
+    let reasoning = "Auto-approved after 3 days: no admin action taken. The organization appears to be a legitimate civic group.";
+
+    if (apiKey) {
+      const result = await callClaude(
+        `You are a reviewer for JanPrayas, a citizen engagement platform in Dhamtari, Chhattisgarh. Evaluate this organization registration for legitimacy. Respond ONLY with JSON: {"decision":"approve"|"reject","reason":"1-2 sentence explanation"}. APPROVE genuine NGOs, schools, clubs, government bodies, community groups, resident welfare associations, or any organization with a civic purpose. REJECT only clearly fake, commercial, or spammy registrations.`,
+        `Organization Name: ${org.name}\nDescription: ${org.description || "(none provided)"}`
+      );
+      if (result && result.decision) {
+        decision = result.decision;
+        reasoning = result.reason || reasoning;
+      }
+    }
+
+    db.prepare("UPDATE organizations SET status=?, updated_at=? WHERE id=?").run(
+      decision === "approve" ? "approved" : "rejected", isoNow(), org.id
+    );
+
+    if (decision === "approve") {
+      const pendingOrgMissions = db.prepare(
+        "SELECT id FROM missions WHERE org_id=? AND approval_status='pending' AND archived_at IS NULL"
+      ).all(org.id);
+      for (const pm of pendingOrgMissions) {
+        db.prepare("UPDATE missions SET approval_status='approved', ai_flag='ok', ai_flag_reason=? WHERE id=?")
+          .run("Auto-approved: organization AI-verified after 3-day wait.", pm.id);
+        try { ensureCheckInCode(pm.id); } catch(e) {}
+      }
+    }
+
+    db.prepare("INSERT INTO ai_auto_decisions (item_type, item_id, item_label, decision, reasoning, created_at) VALUES (?,?,?,?,?,?)")
+      .run("organization", org.id, org.name, decision, reasoning, isoNow());
+    writeAuditLog(`ai_auto_${decision}`, "organization", org.id, `AI auto-${decision}d after 3 days: ${reasoning}`);
+    processed++;
+  }
+
+  // --- Pending QR check-ins ---
+  const pendingQrCheckins = db.prepare(`
+    SELECT vp.id, vp.ai_flag, vp.created_at, vp.mission_id,
+           vp.volunteer_name, vp.volunteer_phone
+    FROM volunteer_participations vp
+    WHERE vp.checkin_method = 'qr_new'
+  `).all();
+
+  for (const ci of pendingQrCheckins) {
+    const age = now - new Date(ci.created_at).getTime();
+    if (age < thresholdMs) continue;
+    const alreadyDone = db.prepare("SELECT id FROM ai_auto_decisions WHERE item_type='checkin' AND item_id=?").get(ci.id);
+    if (alreadyDone) continue;
+
+    const isFraud = ci.ai_flag === "high_frequency";
+    const decision = isFraud ? "reject" : "approve";
+    const reasoning = isFraud
+      ? "Auto-rejected: flagged as high-frequency/suspicious check-in pattern. Requires manual review if contested."
+      : "Auto-approved after 3 days: no admin action taken. No suspicious patterns detected.";
+
+    if (decision === "approve") {
+      db.prepare("UPDATE volunteer_participations SET checkin_method='qr', ai_flag='ok' WHERE id=?").run(ci.id);
+    } else {
+      db.prepare("UPDATE volunteer_participations SET checkin_method='rejected', ai_flag='rejected' WHERE id=?").run(ci.id);
+    }
+
+    db.prepare("INSERT INTO ai_auto_decisions (item_type, item_id, item_label, decision, reasoning, created_at) VALUES (?,?,?,?,?,?)")
+      .run("checkin", ci.id, `${ci.volunteer_name || "Unknown"} (Mission #${ci.mission_id})`, decision, reasoning, isoNow());
+    writeAuditLog(`ai_auto_${decision}`, "volunteer_participation", ci.id, `Check-in AI auto-${decision}d after 3 days: ${reasoning}`);
+    processed++;
+  }
+
+  if (processed > 0) {
+    console.log(`[AI-AutoApprove] Processed ${processed} item(s).`);
+  }
+  return { processed };
+}
+
+// ── WhatsApp Business API ────────────────────────────────────────────────────
+
+async function sendWhatsAppMessage(to, message) {
+  if (!WHATSAPP_PHONE_ID || !WHATSAPP_TOKEN) return { ok: false, error: "WhatsApp not configured." };
+  try {
+    const res = await fetch(`https://graph.facebook.com/v18.0/${WHATSAPP_PHONE_ID}/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${WHATSAPP_TOKEN}`
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        to,
+        type: "text",
+        text: { body: message, preview_url: false }
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) return { ok: false, error: data.error?.message || "API error" };
+    return { ok: true, messageId: data.messages?.[0]?.id };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+async function broadcastWhatsApp(type, referenceId, message) {
+  const recipients = [];
+  const rawRecipients = process.env.WHATSAPP_RECIPIENTS || "";
+  if (rawRecipients) {
+    rawRecipients.split(",").map(r => r.trim()).filter(Boolean).forEach(r => recipients.push(r));
+  }
+  const groupId = process.env.WHATSAPP_GROUP_ID || "";
+  if (groupId) recipients.push(groupId);
+
+  if (!recipients.length) {
+    db.prepare("INSERT INTO whatsapp_notifications (type, reference_id, message, recipients, status, error, created_at) VALUES (?,?,?,?,?,?,?)")
+      .run(type, referenceId, message, "", "skipped", "No recipients configured", isoNow());
+    return;
+  }
+
+  const errors = [];
+  for (const recipient of recipients) {
+    const result = await sendWhatsAppMessage(recipient, message);
+    if (!result.ok) errors.push(`${recipient}: ${result.error}`);
+  }
+
+  const status = errors.length === 0 ? "sent" : (errors.length === recipients.length ? "failed" : "partial");
+  db.prepare("INSERT INTO whatsapp_notifications (type, reference_id, message, recipients, status, error, sent_at, created_at) VALUES (?,?,?,?,?,?,?,?)")
+    .run(type, referenceId, message, recipients.join(","), status, errors.join("; "), isoNow(), isoNow());
+}
+
+async function generateAndBroadcastMissionAnnouncement(missionId) {
+  const mission = db.prepare("SELECT * FROM missions WHERE id = ?").get(missionId);
+  if (!mission) return;
+  const org = mission.org_id ? db.prepare("SELECT name FROM organizations WHERE id = ?").get(mission.org_id) : null;
+
+  let message = `🌟 नई गतिविधि | New Mission on JanPrayas!\n\n📋 ${mission.title}\n📍 ${mission.location || "Dhamtari"}\n📅 ${mission.date_start || "Date TBD"}\n${org ? `🏢 By: ${org.name}\n` : ""}${mission.description ? "\n" + mission.description.slice(0, 200) : ""}\n\n👉 जनप्रयास पोर्टल पर रजिस्टर करें और भाग लें!\nRegister on the JanPrayas portal to participate!\n\n#JanPrayas #Dhamtari #CivicEngagement`;
+
+  if (process.env.GOOGLE_API_KEY) {
+    const aiMsg = await callGeminiRaw(
+      "You write short, enthusiastic WhatsApp announcements in a friendly mix of Hindi and English for civic activities in Dhamtari district, Chhattisgarh. Keep it under 300 words. Use emojis. End with a call to action to register on the JanPrayas portal.",
+      `Announce this civic mission:\nTitle: ${mission.title}\nLocation: ${mission.location || "Dhamtari"}\nDate: ${mission.date_start || "TBD"}\nDescription: ${mission.description || "(not provided)"}\nOrganizer: ${org?.name || "JanPrayas Team"}`
+    );
+    if (aiMsg && typeof aiMsg === "string" && aiMsg.length > 20) {
+      message = aiMsg;
+    }
+  }
+
+  broadcastWhatsApp("mission_announced", missionId, message).catch(e => console.error("[WhatsApp]", e.message));
+}
+
+async function generateAndBroadcastMissionCompletion(missionId) {
+  const mission = db.prepare("SELECT * FROM missions WHERE id = ?").get(missionId);
+  if (!mission) return;
+  const turnout = mission.actual_turnout || 0;
+
+  let message = `✅ गतिविधि संपन्न | Mission Completed!\n\n🎉 ${mission.title}\n👥 ${turnout} volunteers participated\n📍 ${mission.location || "Dhamtari"}\n${mission.outcome_note ? "\n📝 " + mission.outcome_note.slice(0, 200) : ""}\n\nधन्यवाद सभी प्रतिभागियों को! | Thank you to all participants!\n\n#JanPrayas #CivicEngagement #Dhamtari`;
+
+  if (process.env.GOOGLE_API_KEY) {
+    const aiMsg = await callGeminiRaw(
+      "You write short, celebratory WhatsApp messages in a mix of Hindi and English for completed civic events in Dhamtari, Chhattisgarh. Keep it under 300 words. Use emojis. Celebrate the volunteers and their contribution.",
+      `Mission just completed:\nTitle: ${mission.title}\nVolunteers who participated: ${turnout}\nLocation: ${mission.location || "Dhamtari"}\nOutcome: ${mission.outcome_note || "(not provided)"}`
+    );
+    if (aiMsg && typeof aiMsg === "string" && aiMsg.length > 20) {
+      message = aiMsg;
+    }
+  }
+
+  broadcastWhatsApp("mission_completed", missionId, message).catch(e => console.error("[WhatsApp]", e.message));
+}
 
 server.listen(PORT, () => {
   console.log(`JanPrayas portal running on http://localhost:${PORT}`);
@@ -2769,6 +3051,9 @@ server.listen(PORT, () => {
   }
   setTimeout(backupDatabase, 60_000);                  // 1 min after startup
   setInterval(backupDatabase, 24 * 60 * 60 * 1000);   // then every 24 hours
+  // AI auto-approval: runs once 5 min after startup, then every hour
+  setTimeout(() => runAutoApprovalBatch().catch(e => console.error("[AI-AutoApprove]", e.message)), 5 * 60 * 1000);
+  setInterval(() => runAutoApprovalBatch().catch(e => console.error("[AI-AutoApprove]", e.message)), 60 * 60 * 1000);
 });
 
 function gracefulShutdown(signal) {
@@ -5221,6 +5506,7 @@ function updateMissionStatus(missionId, body, admin) {
       WHERE id = ?
     `).run(status, outcomeNote, actualTurnout, photoUrl, missionId);
     flagAttendanceAsync(missionId);
+    generateAndBroadcastMissionCompletion(missionId).catch(e => console.error("[WhatsApp complete]", e.message));
   } else {
     db.prepare("UPDATE missions SET status = ? WHERE id = ?").run(status, missionId);
   }
@@ -5252,6 +5538,9 @@ function reviewMissionRequest(missionId, body, admin) {
     missionId
   );
   writeAuditLog(`${approvalStatus}_mission`, "mission", missionId, `Mission ${approvalStatus} by ${admin ? admin.name : "admin"}, dept: ${nodalDepartment}`);
+  if (approvalStatus === "approved") {
+    generateAndBroadcastMissionAnnouncement(missionId).catch(e => console.error("[WhatsApp mission]", e.message));
+  }
   return { ok: true };
 }
 

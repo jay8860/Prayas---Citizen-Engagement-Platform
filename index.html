@@ -5386,6 +5386,7 @@
           <button class="admin-tab-btn super-admin-only" type="button" data-admin-tab="newsletter" data-i18n="admin-tab-newsletter">Newsletter</button>
           <button class="admin-tab-btn master-admin-only" type="button" data-admin-tab="users" data-i18n="admin-tab-users">Users &amp; Delegation</button>
           <button class="admin-tab-btn" type="button" data-admin-tab="aiqueue">🤖 AI Queue</button>
+          <button class="admin-tab-btn super-admin-only" type="button" data-admin-tab="whatsapp">📲 WhatsApp</button>
           <button class="admin-tab-btn super-admin-only" type="button" data-admin-tab="botlogs">💬 Bot Logs</button>
           <button class="admin-tab-btn" type="button" data-admin-tab="publicfeedback">📣 Public Feedback</button>
         </div>
@@ -6048,6 +6049,14 @@
             </div>
             <div id="geminiTestResult" style="font-size:13px;color:var(--muted)">Click "Test Connection" to verify the Google Gemini API key is working.</div>
           </div>
+          <div class="panel-card" style="margin-bottom:16px">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
+              <h3 style="margin:0">⏱️ AI Auto-Approval (3-Day Rule)</h3>
+              <button class="btn btn-soft" type="button" onclick="runAiAutoApprove()" id="aiAutoApproveBtn">▶ Run Now</button>
+            </div>
+            <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px">Items pending &gt; 3 days with no admin action are auto-decided by AI. Runs automatically every hour. Click "Run Now" to trigger immediately.</p>
+            <div id="aiAutoDecisionsContent"><p style="color:var(--text-muted);font-size:13px">Loading…</p></div>
+          </div>
           <div class="panel-card">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
               <h3 style="margin:0">🤖 AI Moderation Queue</h3>
@@ -6057,6 +6066,26 @@
             <div id="aiQueueContent">
               <p style="color:var(--text-muted);font-size:13px">Loading…</p>
             </div>
+          </div>
+        </div>
+
+        <div class="admin-pane" id="adminPaneWhatsapp">
+          <div class="panel-card" style="margin-bottom:16px">
+            <h3 style="margin:0 0 8px">📲 WhatsApp Auto-Broadcast</h3>
+            <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px">Auto-pushes AI-generated messages to WhatsApp when missions are approved or completed. Configure via environment variables: <code>WHATSAPP_PHONE_NUMBER_ID</code>, <code>WHATSAPP_ACCESS_TOKEN</code>, <code>WHATSAPP_RECIPIENTS</code> (comma-separated numbers), <code>WHATSAPP_GROUP_ID</code> (optional group JID).</p>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:16px">
+              <div>
+                <label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px">Test Recipient (with country code)</label>
+                <input id="waTestTo" type="text" placeholder="e.g. 919876543210" style="border:1px solid var(--border);border-radius:8px;padding:7px 12px;font-size:13px;background:var(--surface-alt,#f8f9fa);color:var(--text);width:200px">
+              </div>
+              <button class="btn btn-primary" type="button" onclick="testWhatsApp()" style="font-size:13px">📤 Send Test</button>
+              <button class="btn btn-soft" type="button" onclick="loadWhatsAppNotifications()">↻ Refresh Log</button>
+            </div>
+            <div id="waTestResult" style="font-size:13px;margin-bottom:12px"></div>
+          </div>
+          <div class="panel-card">
+            <h3 style="margin:0 0 12px">📋 WhatsApp Notification Log</h3>
+            <div id="waNotificationsContent"><p style="color:var(--text-muted);font-size:13px">Loading…</p></div>
           </div>
         </div>
 
@@ -14892,6 +14921,7 @@
         newsletter: "adminPaneNewsletter",
         users: "adminPaneUsers",
         aiqueue: "adminPaneAiqueue",
+        whatsapp: "adminPaneWhatsapp",
         botlogs: "adminPaneBotlogs",
         publicfeedback: "adminPanePublicfeedback"
       };
@@ -14903,7 +14933,8 @@
       if (tab === "analytics") loadAdminAnalytics();
       if (tab === "audit") loadAuditLog();
       if (tab === "users") { loadAdminUsersList(); toggleNewUserScopeField(); }
-      if (tab === "aiqueue") loadAiQueue();
+      if (tab === "aiqueue") { loadAiQueue(); loadAiAutoDecisions(); }
+      if (tab === "whatsapp") loadWhatsAppNotifications();
       if (tab === "botlogs") loadBotLogs();
       if (tab === "publicfeedback") loadAdminPublicFeedback();
       if (tab === "poster") renderPosterMissionOptions();
@@ -15083,6 +15114,114 @@
         loadAiQueue();
       } catch(e) {
         handleRequestError(e);
+      }
+    }
+
+    async function runAiAutoApprove() {
+      const btn = document.getElementById("aiAutoApproveBtn");
+      if (btn) { btn.disabled = true; btn.textContent = "⏳ Running…"; }
+      try {
+        const data = await apiRequest("/api/admin/ai-auto-approve/run", { method: "POST" });
+        showToast(`AI auto-approval done. ${data.processed} item(s) processed.`, "✅");
+        loadAiAutoDecisions();
+      } catch(e) {
+        handleRequestError(e);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "▶ Run Now"; }
+      }
+    }
+
+    async function loadAiAutoDecisions() {
+      const el = document.getElementById("aiAutoDecisionsContent");
+      if (!el) return;
+      try {
+        const data = await apiRequest("/api/admin/ai-auto-decisions");
+        const decisions = data.decisions || [];
+        if (!decisions.length) {
+          el.innerHTML = `<p style="color:var(--text-muted);font-size:13px">No AI auto-decisions yet. Items pending &gt; 3 days will appear here after the next batch run.</p>`;
+          return;
+        }
+        const rows = decisions.slice(0, 50).map(d => {
+          const badge = d.decision === "approve"
+            ? `<span style="background:#D1FAE5;color:#065F46;padding:2px 10px;border-radius:12px;font-size:11px;font-weight:700">✅ Approved</span>`
+            : `<span style="background:#FEE2E2;color:#991B1B;padding:2px 10px;border-radius:12px;font-size:11px;font-weight:700">❌ Rejected</span>`;
+          const typeIcon = d.item_type === "mission" ? "📋" : d.item_type === "organization" ? "🏢" : "📍";
+          return `<tr>
+            <td style="font-size:12px;white-space:nowrap;padding:8px 10px;border-bottom:1px solid var(--border)">${new Date(d.created_at).toLocaleDateString("en-IN")}</td>
+            <td style="font-size:12px;padding:8px 10px;border-bottom:1px solid var(--border)">${typeIcon} ${d.item_type}</td>
+            <td style="font-size:12px;padding:8px 10px;border-bottom:1px solid var(--border);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${d.item_label || "#" + d.item_id}</td>
+            <td style="padding:8px 10px;border-bottom:1px solid var(--border)">${badge}</td>
+            <td style="font-size:12px;padding:8px 10px;border-bottom:1px solid var(--border);color:var(--text-muted)">${(d.reasoning || "").slice(0, 120)}</td>
+          </tr>`;
+        }).join("");
+        el.innerHTML = `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">
+          <thead><tr>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Date</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Type</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Item</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Decision</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Reasoning</th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>
+        <p style="font-size:12px;color:var(--text-muted);margin-top:8px">Showing last ${decisions.slice(0,50).length} of ${decisions.length} decisions.</p>`;
+      } catch(e) {
+        if (el) el.innerHTML = `<p style="color:var(--text-muted);font-size:13px">Could not load decisions.</p>`;
+      }
+    }
+
+    async function loadWhatsAppNotifications() {
+      const el = document.getElementById("waNotificationsContent");
+      if (!el) return;
+      try {
+        const data = await apiRequest("/api/admin/whatsapp-notifications");
+        const notifs = data.notifications || [];
+        if (!notifs.length) {
+          el.innerHTML = `<p style="color:var(--text-muted);font-size:13px">No WhatsApp notifications sent yet. Configure env vars and approve/complete a mission to trigger the first one.</p>`;
+          return;
+        }
+        const rows = notifs.slice(0, 50).map(n => {
+          const statusColor = n.status === "sent" ? "#065F46" : n.status === "failed" ? "#991B1B" : n.status === "skipped" ? "#6B7280" : "#92400E";
+          const statusBg = n.status === "sent" ? "#D1FAE5" : n.status === "failed" ? "#FEE2E2" : n.status === "skipped" ? "#F3F4F6" : "#FEF3C7";
+          const typeIcon = n.type === "mission_announced" ? "📢" : n.type === "mission_completed" ? "✅" : "📲";
+          return `<tr>
+            <td style="font-size:12px;white-space:nowrap;padding:8px 10px;border-bottom:1px solid var(--border)">${new Date(n.created_at).toLocaleDateString("en-IN")}</td>
+            <td style="font-size:12px;padding:8px 10px;border-bottom:1px solid var(--border)">${typeIcon} ${n.type.replace("_", " ")}</td>
+            <td style="font-size:12px;padding:8px 10px;border-bottom:1px solid var(--border)">${n.recipients ? n.recipients.split(",").length + " recipient(s)" : "—"}</td>
+            <td style="padding:8px 10px;border-bottom:1px solid var(--border)"><span style="background:${statusBg};color:${statusColor};padding:2px 10px;border-radius:12px;font-size:11px;font-weight:700">${n.status}</span></td>
+            <td style="font-size:12px;padding:8px 10px;border-bottom:1px solid var(--border);color:var(--text-muted)">${(n.error || "").slice(0, 80)}</td>
+          </tr>`;
+        }).join("");
+        el.innerHTML = `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse">
+          <thead><tr>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Date</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Type</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Recipients</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Status</th>
+            <th style="text-align:left;font-size:11px;font-weight:700;color:var(--text-muted);padding:6px 10px;border-bottom:2px solid var(--border)">Error</th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table></div>`;
+      } catch(e) {
+        if (el) el.innerHTML = `<p style="color:var(--text-muted);font-size:13px">Could not load notifications.</p>`;
+      }
+    }
+
+    async function testWhatsApp() {
+      const to = (document.getElementById("waTestTo")?.value || "").trim();
+      const resultEl = document.getElementById("waTestResult");
+      if (!to) { if (resultEl) resultEl.innerHTML = `<span style="color:#DC2626">Please enter a recipient number.</span>`; return; }
+      if (resultEl) resultEl.innerHTML = `<span style="color:var(--text-muted)">⏳ Sending test…</span>`;
+      try {
+        const data = await apiRequest("/api/admin/whatsapp-notifications/test", {
+          method: "POST",
+          body: JSON.stringify({ to })
+        });
+        if (resultEl) resultEl.innerHTML = data.ok
+          ? `<span style="color:#065F46">✅ Test message sent! Message ID: ${data.messageId || "—"}</span>`
+          : `<span style="color:#DC2626">❌ Failed: ${data.error || "Unknown error"}</span>`;
+      } catch(e) {
+        if (resultEl) resultEl.innerHTML = `<span style="color:#DC2626">❌ Error: ${e.message}</span>`;
       }
     }
 
