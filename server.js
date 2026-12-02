@@ -1758,6 +1758,29 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, updateVolunteerPhone(body));
     }
 
+    if (req.method === "POST" && url.pathname === "/api/cert-downloaded") {
+      const body = await readJsonBody(req);
+      const name = String(body.volunteerName || "").slice(0, 100);
+      const missionId = Number(body.missionId || 0) || null;
+      const missionTitle = String(body.missionTitle || "").slice(0, 200);
+      writeAuditLog("cert_downloaded", "mission", missionId, `Certificate downloaded by ${name} for mission: ${missionTitle}`);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/org/notifications") {
+      const orgPayload = requireOrg(req);
+      const rows = db.prepare(
+        "SELECT id, type, title, message, mission_id, read, created_at FROM notifications WHERE recipient_type='organization' AND recipient_phone=? ORDER BY created_at DESC LIMIT 20"
+      ).all(String(orgPayload.oid));
+      return sendJson(res, 200, { notifications: rows });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/org/notifications/read") {
+      const orgPayload = requireOrg(req);
+      db.prepare("UPDATE notifications SET read = 1 WHERE recipient_type='organization' AND recipient_phone=?").run(String(orgPayload.oid));
+      return sendJson(res, 200, { ok: true });
+    }
+
     if (req.method === "POST" && url.pathname === "/api/org/request-password-reset") {
       const body = await readJsonBody(req);
       return sendJson(res, 200, await requestOrgPasswordReset(body));
@@ -5232,8 +5255,16 @@ function listOrgMissions(orgPayload) {
       const qrVerifiedCount = db.prepare(
         `SELECT COUNT(*) AS n FROM volunteer_participations WHERE mission_id = ? AND checkin_method IN ('qr','qr_new')`
       ).get(m.id).n;
+      const volunteerList = db.prepare(
+        `SELECT vp.name, vp.normalized_phone, pp.checkin_method, pp.created_at
+         FROM volunteer_participations pp
+         JOIN volunteer_profiles vp ON vp.id = pp.volunteer_profile_id
+         WHERE pp.mission_id = ?
+         ORDER BY pp.created_at DESC LIMIT 50`
+      ).all(m.id).map(r => ({ name: r.name, phone: r.normalized_phone ? r.normalized_phone.slice(-4).padStart(10,"*") : "", method: r.checkin_method, at: r.created_at }));
       return {
         ...m,
+        volunteerList,
         checkInCode: m.check_in_code || "",
         walkinCount,
         qrVerifiedCount,
@@ -5594,6 +5625,19 @@ function reviewMissionRequest(missionId, body, admin) {
     missionId
   );
   writeAuditLog(`${approvalStatus}_mission`, "mission", missionId, `Mission ${approvalStatus} by ${admin ? admin.name : "admin"}, dept: ${nodalDepartment}`);
+  // Notify the org about their mission decision
+  try {
+    const mRow = db.prepare("SELECT title, org_id FROM missions WHERE id = ?").get(missionId);
+    if (mRow && mRow.org_id) {
+      const notifTitle = approvalStatus === "approved" ? "Mission Approved ✅" : "Mission Rejected ❌";
+      const notifMsg = approvalStatus === "approved"
+        ? `Your mission "${mRow.title}" has been approved and is now live on the portal.`
+        : `Your mission "${mRow.title}" was not approved. Please contact the district admin for details.`;
+      db.prepare(
+        "INSERT INTO notifications (recipient_type, recipient_phone, type, title, message, mission_id) VALUES ('organization', ?, 'mission_review', ?, ?, ?)"
+      ).run(String(mRow.org_id), notifTitle, notifMsg, missionId);
+    }
+  } catch(e) { console.error("[OrgNotif]", e.message); }
   if (approvalStatus === "approved") {
     generateAndBroadcastMissionAnnouncement(missionId).catch(e => console.error("[WhatsApp mission]", e.message));
     autoGenerateMissionAnnouncement(missionId).catch(e => console.error("[AutoAnnounce]", e.message));
@@ -6888,6 +6932,9 @@ function getTodaySummary() {
   const newFeedback = db.prepare("SELECT COUNT(*) AS n FROM public_feedback WHERE status='new'").get().n;
   const completionRequests = db.prepare("SELECT COUNT(*) AS n FROM missions WHERE completion_requested=1 AND status!='completed' AND archived_at IS NULL").get().n;
   const pendingStories = db.prepare("SELECT COUNT(*) AS n FROM stories WHERE status='pending'").get().n;
+  const completionMissions = db.prepare(
+    "SELECT id, title, completion_requested_by, completion_requested_note FROM missions WHERE completion_requested=1 AND status!='completed' AND archived_at IS NULL ORDER BY id DESC LIMIT 5"
+  ).all();
 
   const recentActivity = db.prepare(`
     SELECT vp.volunteer_profile_id, vp.checkin_method, vp.created_at, m.title AS mission_title, m.ward
@@ -6904,6 +6951,7 @@ function getTodaySummary() {
     newFeedback,
     completionRequests,
     pendingStories,
+    completionMissions,
     totalActionItems: pendingCheckins + pendingCommunityMissions + pendingOrgs + newFeedback + completionRequests + pendingStories,
     recentActivity
   };

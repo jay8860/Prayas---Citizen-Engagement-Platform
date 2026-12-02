@@ -3500,6 +3500,12 @@
               <button class="filter-btn" type="button" data-mission-view="active" onclick="setMissionView('active')">🟢 <span data-i18n="missions-view-active">Active &amp; Upcoming</span></button>
               <button class="filter-btn" type="button" data-mission-view="completed" onclick="setMissionView('completed')">✅ <span data-i18n="missions-view-completed">Completed</span></button>
             </div>
+            <div id="quickFilterChips" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+              <button class="filter-btn active" id="qf-all" type="button" onclick="setQuickFilter('all')">🌐 All</button>
+              <button class="filter-btn" id="qf-week" type="button" onclick="setQuickFilter('week')">📅 This Week</button>
+              <button class="filter-btn" id="qf-area" type="button" onclick="setQuickFilter('area')">📍 My Area</button>
+              <button class="filter-btn" id="qf-open" type="button" onclick="setQuickFilter('open')">🟢 Open Now</button>
+            </div>
             <div class="filters" id="categoryFilters"></div>
             <div class="missions-grid" id="missionsGrid"></div>
           </div>
@@ -3831,6 +3837,10 @@
               </div>
 
               <form id="orgLoginForm">
+                <div style="display:flex;justify-content:flex-end;margin-bottom:8px">
+                  <button type="button" class="btn btn-soft" style="font-size:12px;padding:4px 10px" onclick="toggleLang()"
+                    id="orgLoginLangBtn">हिंदी / EN</button>
+                </div>
                 <h3 class="form-card-title" data-i18n="org-login-title">Organization Login</h3>
                 <div class="form-row">
                   <div class="form-group">
@@ -3956,7 +3966,9 @@
 
             <!-- Logged-in: tabbed dashboard -->
             <div id="orgAuthLoggedIn" class="hidden">
+              <div id="orgNotifBanner" hidden style="margin-bottom:12px"></div>
               <div id="orgStatusBanner"></div>
+              <div id="orgImpactStats"></div>
 
               <!-- Getting Started guide (collapsible) -->
               <details id="orgGettingStarted" style="margin-bottom:18px;border:1px solid var(--border);border-radius:12px;overflow:hidden">
@@ -4932,7 +4944,10 @@
           <h2 class="modal-title" data-i18n="passport-title">Volunteer Passport</h2>
           <p class="modal-subtitle" data-i18n="passport-subtitle">Recognising sustained civic contribution.</p>
         </div>
-        <button class="modal-close" type="button" data-close-modal="passportModal">✕</button>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button type="button" class="btn btn-soft" style="font-size:12px;padding:4px 10px" onclick="toggleLang()">हिंदी / EN</button>
+          <button class="modal-close" type="button" data-close-modal="passportModal">✕</button>
+        </div>
       </div>
       <div class="modal-body">
         <div id="passportNotifBanner" hidden style="margin-bottom:12px"></div>
@@ -4978,6 +4993,7 @@
           <div class="message-text" id="passportEligibilityText"></div>
         </div>
         <button class="btn btn-saffron" id="downloadCertificateBtn" type="button" style="width:100%;margin-top:18px" data-i18n="passport-download">Download Certificate</button>
+        <a id="certWhatsAppShareBtn" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-green" style="width:100%;margin-top:8px;display:none;align-items:center;justify-content:center;gap:8px;text-decoration:none"><i class="fa-brands fa-whatsapp"></i> Share Certificate on WhatsApp</a>
         <button class="btn btn-secondary" id="downloadIdCardBtn" type="button" style="width:100%;margin-top:10px">Download Volunteer ID Card</button>
         <button class="btn btn-green" id="sharePassportWhatsAppBtn" type="button" style="width:100%;margin-top:10px"><i class="fa-brands fa-whatsapp"></i> Share on WhatsApp</button>
         <div style="margin-top:16px">
@@ -5155,6 +5171,9 @@
           </div>
           <div id="checkInStep3Error" style="color:var(--danger,#DC2626);font-size:13px;margin-top:10px"></div>
         </div>
+
+        <!-- Step 4: pending review result panel (amber) -->
+        <div id="checkInStep4" style="display:none"></div>
       </div>
     </div>
   </div>
@@ -5201,6 +5220,26 @@
         <button class="btn btn-primary" type="button" style="width:100%" onclick="submitOrgResubmit()">
           Resubmit Closure Request
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mission submit preview modal -->
+  <div class="modal-overlay" id="missionPreviewModal">
+    <div class="modal-shell narrow">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title">Review Mission Before Posting</h2>
+          <p class="modal-subtitle">Please confirm all details before submitting.</p>
+        </div>
+        <button class="modal-close" type="button" onclick="document.getElementById('missionPreviewModal').classList.remove('active')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="missionPreviewContent"></div>
+        <div style="display:flex;gap:10px;margin-top:16px">
+          <button class="btn btn-soft" type="button" style="flex:1" onclick="document.getElementById('missionPreviewModal').classList.remove('active')">← Edit</button>
+          <button class="btn btn-primary" type="button" style="flex:2" onclick="confirmPostMission()">✅ Confirm &amp; Post</button>
+        </div>
       </div>
     </div>
   </div>
@@ -5799,8 +5838,13 @@
 
         <div class="admin-pane" id="adminPaneOrganizations">
           <div class="panel-card">
-            <h3 data-i18n="admin-org-title">Organizational Showcase — Review Queue</h3>
-            <p data-i18n="admin-org-subtitle">Approve organizations before they appear publicly, or edit/remove anything already published to deal with fake accounts or inappropriate photos.</p>
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:10px">
+              <div>
+                <h3 data-i18n="admin-org-title" style="margin:0 0 4px">Organizational Showcase — Review Queue</h3>
+                <p data-i18n="admin-org-subtitle" style="margin:0;font-size:13px;color:var(--muted)">Approve organizations before they appear publicly, or edit/remove anything already published to deal with fake accounts or inappropriate photos.</p>
+              </div>
+              <button type="button" class="btn btn-primary" style="font-size:12px;white-space:nowrap" onclick="quickApproveAllPendingOrgs()">⚡ Approve All (No Red Flags)</button>
+            </div>
             <div id="adminOrgManageList"></div>
           </div>
         </div>
@@ -9861,6 +9905,9 @@
     function filteredMissions() {
       const q = state.missionSearch.toLowerCase().trim();
       const view = state.missionView || "active";
+      const qf = state.quickFilter || "all";
+      const nowMs = Date.now();
+      const weekEnd = nowMs + 7 * 24 * 60 * 60 * 1000;
       return state.missions.filter((mission) => {
         const publicOk = mission.approvalStatus !== "pending" && mission.approvalStatus !== "rejected";
         const viewOk = view === "completed" ? mission.status === "completed" : mission.status !== "completed";
@@ -9870,8 +9917,26 @@
           mission.location.toLowerCase().includes(q) ||
           (mission.desc || "").toLowerCase().includes(q) ||
           (mission.ward || "").toLowerCase().includes(q);
-        return publicOk && viewOk && categoryOk && searchOk;
+        let quickOk = true;
+        if (qf === "week") {
+          const d = mission.dateStart ? new Date(mission.dateStart).getTime() : (mission.date ? new Date(mission.date).getTime() : 0);
+          quickOk = d >= nowMs && d <= weekEnd;
+        } else if (qf === "area") {
+          const userArea = (state.volunteers && state.volunteers.length && state.volunteers[0].ward) ? state.volunteers[0].ward : "";
+          quickOk = !userArea || (mission.ward || "").toLowerCase().includes(userArea.toLowerCase());
+        } else if (qf === "open") {
+          quickOk = mission.status === "open" && (mission.volunteers || 0) < (mission.total || 999);
+        }
+        return publicOk && viewOk && categoryOk && searchOk && quickOk;
       });
+    }
+
+    function setQuickFilter(f) {
+      state.quickFilter = f;
+      document.querySelectorAll("[id^='qf-']").forEach(b => b.classList.remove("active"));
+      const btn = document.getElementById("qf-" + f);
+      if (btn) btn.classList.add("active");
+      renderMissions();
     }
 
     function setMissionView(view) {
@@ -9920,15 +9985,18 @@
           // of only at the physical venue, defeating attendance verification.
           // They remain visible in the admin mission list for organizers.
 
+          const isFull = mission.status === "open" && (mission.volunteers || 0) >= (mission.total || 1);
           return `
             <article class="mission-card">
-              <div class="mission-banner" style="background:${mission.bg}">
+              <div class="mission-banner" style="background:${mission.bg};position:relative">
                 ${mission.photoUrl
                   ? `<img src="${escapeHtml(mission.photoUrl)}" class="mission-banner-photo" alt="" loading="lazy"><div class="mission-banner-overlay"></div>`
                   : `<span class="mission-banner-icon">${mission.emoji}</span>`}
                 <span class="mission-tag">${escapeHtml(categoryLabel(mission.category))}</span>
                 <span class="mission-status status-${mission.status}">${escapeHtml(statusLabel(mission.status))}</span>
                 ${timing ? `<span class="mission-timing-badge tone-${timing.tone}">${timing.label}</span>` : ""}
+                ${isFull ? `<span style="position:absolute;top:8px;right:8px;background:#DC2626;color:#fff;border-radius:99px;padding:3px 10px;font-size:11px;font-weight:800;letter-spacing:.5px;z-index:2;box-shadow:0 2px 6px rgba(0,0,0,.3)">FULL</span>` : ""}
+                ${mission.status === "completed" ? `<span style="position:absolute;top:8px;right:8px;background:#374151;color:#fff;border-radius:99px;padding:3px 10px;font-size:11px;font-weight:800;letter-spacing:.5px;z-index:2;box-shadow:0 2px 6px rgba(0,0,0,.3)">DONE ✓</span>` : ""}
               </div>
               <div class="mission-body">
                 <h3 class="mission-title">${escapeHtml(mission.title)}</h3>
@@ -10406,6 +10474,31 @@
       }
     }
 
+    async function loadOrgNotifications() {
+      try {
+        const data = await orgApiRequest("/api/org/notifications");
+        const notifs = data.notifications || [];
+        const unread = notifs.filter(n => !n.read);
+        const bannerEl = document.getElementById("orgNotifBanner");
+        if (!bannerEl || !unread.length) return;
+        bannerEl.hidden = false;
+        bannerEl.innerHTML = unread.map(n => `
+          <div style="background:${n.type==='mission_review'&&n.title.includes('✅')?"#DCFCE7":"#FEF3C7"};border:1px solid ${n.type==='mission_review'&&n.title.includes('✅')?"#86efac":"#fbbf24"};border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px">
+            <div style="font-weight:700;color:${n.type==='mission_review'&&n.title.includes('✅')?"#166534":"#92400e"}">${escapeHtml(n.title)}</div>
+            <div style="margin-top:4px;color:${n.type==='mission_review'&&n.title.includes('✅')?"#15803d":"#78350f"}">${escapeHtml(n.message)}</div>
+          </div>`).join("") +
+          `<button type="button" class="btn btn-soft" style="font-size:11px;padding:2px 8px" onclick="orgMarkNotifsRead()">Mark all read ✓</button>`;
+      } catch {}
+    }
+
+    async function orgMarkNotifsRead() {
+      try {
+        await orgApiRequest("/api/org/notifications/read", { method: "POST", body: "{}" });
+        const bannerEl = document.getElementById("orgNotifBanner");
+        if (bannerEl) bannerEl.hidden = true;
+      } catch {}
+    }
+
     function renderOrgDashboard() {
       const org = state.orgAuth.org;
       if (!org) return;
@@ -10414,6 +10507,32 @@
       document.getElementById("orgProfilePhone").value = org.contactPhone || "";
       document.getElementById("orgProfileEmail").value = org.contactEmail || "";
       document.getElementById("orgProfileDescription").value = org.description || "";
+      loadOrgNotifications();
+
+      // Impact stats
+      const impactEl = document.getElementById("orgImpactStats");
+      if (impactEl && state.orgAuth) {
+        orgApiRequest("/api/organizations/me/missions").then(data => {
+          const ms = data.missions || [];
+          const totalMissions = ms.length;
+          const approved = ms.filter(m => m.approval_status === "approved").length;
+          const completed = ms.filter(m => m.status === "completed").length;
+          const totalVols = ms.reduce((s, m) => s + (m.volunteers || 0), 0);
+          impactEl.innerHTML = `
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px">
+              ${[
+                { icon:"📋", val:totalMissions, lbl:"Missions" },
+                { icon:"✅", val:approved, lbl:"Approved" },
+                { icon:"🏁", val:completed, lbl:"Completed" },
+                { icon:"👥", val:totalVols, lbl:"Volunteers" }
+              ].map(s => `<div style="background:var(--surface-alt,#f8f9fa);border-radius:10px;padding:12px 8px;text-align:center">
+                <div style="font-size:18px">${s.icon}</div>
+                <div style="font-size:22px;font-weight:800;color:var(--navy,#1B3A6B)">${s.val}</div>
+                <div style="font-size:11px;color:var(--text-muted)">${s.lbl}</div>
+              </div>`).join("")}
+            </div>`;
+        }).catch(() => {});
+      }
 
       const banner = document.getElementById("orgStatusBanner");
       const statusCopy = {
@@ -10879,6 +10998,20 @@
                 📄 Download Check-in Poster
               </button>
             </div>` : "";
+          const vList = Array.isArray(m.volunteerList) ? m.volunteerList : [];
+          const volunteerListSection = vList.length ? `
+            <details style="margin-top:10px">
+              <summary style="font-size:12px;color:var(--text-muted);cursor:pointer;user-select:none;padding:6px 0">
+                👥 View ${vList.length} registered volunteer${vList.length !== 1 ? "s" : ""}
+              </summary>
+              <div style="margin-top:8px;border:1px solid var(--border);border-radius:8px;overflow:hidden;max-height:260px;overflow-y:auto">
+                ${vList.map((v,i) => `<div style="display:flex;gap:10px;align-items:center;padding:7px 10px;font-size:12px;${i%2===0?"background:var(--surface-alt,#f8f9fa)":""}">
+                  <span style="font-weight:600;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(v.name)}</span>
+                  <span style="color:var(--text-muted);font-family:monospace">${escapeHtml(v.phone)}</span>
+                  <span style="color:${v.method==='walkin'?"#16a34a":"#1d4ed8"};font-size:11px;font-weight:600">${v.method==='walkin'?"Walk-in":"QR"}</span>
+                </div>`).join("")}
+              </div>
+            </details>` : "";
           return `<div style="background:var(--card-bg,#fff);border:${isReturned ? "2px solid #F59E0B" : "1px solid var(--border)"};border-radius:12px;padding:14px 16px">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">
               <div style="font-weight:700;font-size:14px">${escapeHtml(m.title)}</div>
@@ -10890,6 +11023,7 @@
             <div style="font-size:12px;color:var(--text-muted);margin-top:2px">
               👥 ${m.volunteers || 0} registered / ${m.total} slots &nbsp;|&nbsp; ✅ ${m.qrVerifiedCount || 0} QR-verified &nbsp;|&nbsp; 🤝 ${m.walkinCount || 0} walk-in
             </div>
+            ${volunteerListSection}
             ${returnedBanner}
             ${pendingBanner}
             ${qrSection}
@@ -13556,8 +13690,12 @@
         }
         showToast(
           state.lang === "hi"
-            ? (selectedMission ? `${volunteerName} इस मिशन से जुड़ गए हैं।` : `${volunteerName} अब JanPrayas के स्वयंसेवक हैं।`)
-            : (selectedMission ? `${volunteerName} has joined this mission.` : `${volunteerName} is now registered on JanPrayas.`),
+            ? (selectedMission
+                ? `${volunteerName} इस मिशन से जुड़ गए हैं। +50 अंक मिलेंगे और पूर्ण होने पर प्रमाणपत्र जारी होगा।`
+                : `${volunteerName} अब JanPrayas के स्वयंसेवक हैं।`)
+            : (selectedMission
+                ? `${volunteerName} has joined this mission. +50 points on completion — plus a shareable certificate! 🏅`
+                : `${volunteerName} is now registered on JanPrayas.`),
           "🎉"
         );
       } catch (error) {
@@ -14188,6 +14326,28 @@
         link.download = `${leader.name.replace(/\s+/g, "_")}_certificate.png`;
         link.click();
         showToast(hi ? "प्रमाणपत्र डाउनलोड हो गया।" : "Certificate downloaded.", "🏅");
+        // Audit log
+        fetch("/api/cert-downloaded", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            volunteerName: leader.name,
+            missionId: completedActivities[0]?.missionId || 0,
+            missionTitle: completedActivities[0]?.missionTitle || ""
+          })
+        }).catch(() => {});
+        // WhatsApp share
+        const shareMsg = encodeURIComponent(
+          (hi
+            ? `मैंने JanPrayas पर अपना नागरिक प्रमाणपत्र अर्जित किया! 🏅\nसत्यापित करें: ${verifyUrl}`
+            : `I earned my JanPrayas Civic Certificate! 🏅\nVerify it: ${verifyUrl}`) +
+          "\n\n#JanPrayas #CivicEngagement"
+        );
+        const waBtn = document.getElementById("certWhatsAppShareBtn");
+        if (waBtn) {
+          waBtn.href = `https://wa.me/?text=${shareMsg}`;
+          waBtn.style.display = "inline-flex";
+        }
       };
 
       if (typeof QRCode === "undefined") {
@@ -14964,7 +15124,7 @@
       const pane = document.getElementById(map[tab]);
       if (pane) pane.classList.add("active");
 
-      if (tab === "today") loadTodayHub();
+      if (tab === "today") { loadTodayHub(); startTodayAutoRefresh(); } else { stopTodayAutoRefresh(); }
       if (tab === "analytics") loadAdminAnalytics();
       if (tab === "audit") loadAuditLog();
       if (tab === "users") { loadAdminUsersList(); toggleNewUserScopeField(); }
@@ -15003,6 +15163,15 @@
       }
     }
 
+    let _todayRefreshTimer = null;
+    function startTodayAutoRefresh() {
+      stopTodayAutoRefresh();
+      _todayRefreshTimer = setInterval(loadTodayHub, 60000);
+    }
+    function stopTodayAutoRefresh() {
+      if (_todayRefreshTimer) { clearInterval(_todayRefreshTimer); _todayRefreshTimer = null; }
+    }
+
     async function loadTodayHub() {
       const el = document.getElementById("todayHubContent");
       if (!el) return;
@@ -15033,13 +15202,33 @@
         items.forEach(it => {
           const count = d[it.key] || 0;
           const urgent = count > 0;
-          html += `<div onclick="switchAdminTab('${it.tab}')" style="cursor:pointer;background:${urgent ? "var(--navy,#1B3A6B)" : "var(--surface-alt,#f8f9fa)"};color:${urgent ? "#fff" : "var(--text-muted)"};border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:6px;transition:opacity .15s" onmouseenter="this.style.opacity='.85'" onmouseleave="this.style.opacity='1'">
+          const clickFn = it.key === "pendingOrgs"
+            ? `switchAdminTab('organizations');setTimeout(()=>filterAdminOrgsByStatus('pending'),300)`
+            : `switchAdminTab('${it.tab}')`;
+          html += `<div onclick="${clickFn}" style="cursor:pointer;background:${urgent ? "var(--navy,#1B3A6B)" : "var(--surface-alt,#f8f9fa)"};color:${urgent ? "#fff" : "var(--text-muted)"};border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:6px;transition:opacity .15s" onmouseenter="this.style.opacity='.85'" onmouseleave="this.style.opacity='1'">
             <div style="font-size:24px">${it.icon}</div>
             <div style="font-size:26px;font-weight:800">${count}</div>
             <div style="font-size:12px;opacity:.85">${count > 0 ? it.label : it.zero}</div>
           </div>`;
         });
         html += `</div></div>`;
+        if (d.completionMissions && d.completionMissions.length) {
+          html += `<div class="panel-card" style="margin-top:16px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+            <h4 style="margin:0;font-size:14px">📸 Completion Requests (${d.completionMissions.length})</h4>
+            <button type="button" class="btn btn-soft" style="font-size:12px;padding:4px 10px" onclick="switchAdminTab('missions')">View All</button>
+          </div><div style="display:flex;flex-direction:column;gap:8px">`;
+          d.completionMissions.forEach(cr => {
+            html += `<div style="display:flex;gap:10px;align-items:flex-start;font-size:13px;padding:10px 12px;border-radius:8px;background:var(--surface-alt,#f8f9fa);border:1px solid var(--border)">
+              <span style="font-size:18px;flex-shrink:0">📋</span>
+              <div style="flex:1;min-width:0">
+                <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escHtml(cr.title)}</div>
+                <div style="color:var(--text-muted);font-size:12px">By: ${escHtml(cr.completion_requested_by || "org")} · ${escHtml((cr.completion_requested_note || "").slice(0,80))}</div>
+              </div>
+              <button type="button" class="btn btn-primary" style="font-size:11px;padding:4px 10px;flex-shrink:0" onclick="switchAdminTab('missions')">Review</button>
+            </div>`;
+          });
+          html += `</div></div>`;
+        }
         if (d.recentActivity && d.recentActivity.length) {
           html += `<div class="panel-card"><h4 style="margin:0 0 12px;font-size:14px">Recent Activity</h4><div style="display:flex;flex-direction:column;gap:8px">`;
           d.recentActivity.forEach(r => {
@@ -15272,7 +15461,8 @@
       container.innerHTML = `<p style="color:var(--muted)">${state.lang === "hi" ? "लोड हो रहा है..." : "Loading..."}</p>`;
       try {
         const payload = await apiRequest("/api/admin/organizations");
-        renderAdminOrganizationsList(payload.organizations || []);
+        state.adminOrganizations = payload.organizations || [];
+        renderAdminOrganizationsList(state.adminOrganizations);
       } catch (error) {
         handleRequestError(error);
       }
@@ -15286,6 +15476,32 @@
         suspended: { label: state.lang === "hi" ? "निलंबित" : "Suspended", bg: "#FEE2E2", color: "#B91C1C" }
       }[status] || { label: status, bg: "#F1F5F9", color: "#475569" };
       return `<span style="background:${map.bg};color:${map.color};font-size:11px;font-weight:700;padding:3px 10px;border-radius:20px">${map.label}</span>`;
+    }
+
+    async function quickApproveAllPendingOrgs() {
+      const orgs = (state.adminOrganizations || []).filter(o => o.status === "pending" && !o.aiFlag);
+      if (!orgs.length) { showToast("No clean pending orgs to approve.", "ℹ️"); return; }
+      if (!confirm(`Approve all ${orgs.length} pending org(s) with no red flags?`)) return;
+      let done = 0;
+      for (const org of orgs) {
+        try { await apiRequest(`/api/admin/organizations/${org.id}/review`, { method: "POST", body: JSON.stringify({ status: "approved" }) }); done++; } catch {}
+      }
+      await loadAdminOrganizations();
+      showToast(`Approved ${done} organization${done !== 1 ? "s" : ""}.`, "✅");
+    }
+
+    function filterAdminOrgsByStatus(status) {
+      const orgs = state.adminOrganizations || [];
+      const filtered = status ? orgs.filter(o => o.status === status) : orgs;
+      renderAdminOrganizationsList(filtered);
+      // Add a clear-filter note
+      const container = document.getElementById("adminOrgManageList");
+      if (status && filtered.length) {
+        container.insertAdjacentHTML("afterbegin", `<div style="background:#FEF3C7;border:1px solid #fbbf24;border-radius:8px;padding:8px 12px;margin-bottom:12px;font-size:12px;color:#92400E;display:flex;justify-content:space-between;align-items:center">
+          <span>Showing ${filtered.length} ${status} org${filtered.length !== 1 ? "s" : ""}</span>
+          <button type="button" class="btn btn-soft" style="font-size:11px;padding:2px 8px" onclick="renderAdminOrganizationsList(state.adminOrganizations||[])">Show All</button>
+        </div>`);
+      }
     }
 
     function renderAdminOrganizationsList(orgs) {
@@ -16125,6 +16341,8 @@
       ["pmTitle","pmDescription","pmImpact"].forEach((id) => document.getElementById(id)?.dispatchEvent(new Event("input")));
     }
 
+    let _missionPreviewData = null;
+
     async function submitPostMissionForm(event) {
       event.preventDefault();
       const category = document.getElementById("pmCategory").value || "other";
@@ -16137,32 +16355,71 @@
         return;
       }
       const { dateStart: pmDateStart, dateEnd: pmDateEnd } = assembleMissionDateISO("pm");
+      _missionPreviewData = {
+        editMissionId,
+        category,
+        ward: document.getElementById("pmWard").value.trim(),
+        title: document.getElementById("pmTitle").value.trim(),
+        desc: document.getElementById("pmDescription").value.trim(),
+        date: missionDate,
+        dateStart: pmDateStart,
+        dateEnd: pmDateEnd,
+        location: document.getElementById("pmLocation").value.trim(),
+        nodalDepartment,
+        coordinator: document.getElementById("pmCoordinator").value.trim(),
+        duration: assembleMissionDuration("pm"),
+        total: slots,
+        status: "open",
+        age: "16+",
+        impact: document.getElementById("pmImpact").value.trim() || (state.lang === "hi" ? "अभी शुरू हुआ" : "Just launched")
+      };
+      // Show preview modal
+      const overlay = document.getElementById("missionPreviewModal");
+      if (overlay) {
+        document.getElementById("missionPreviewContent").innerHTML = `
+          <table style="width:100%;border-collapse:collapse;font-size:13px">
+            ${[
+              ["Title", _missionPreviewData.title],
+              ["Category", _missionPreviewData.category],
+              ["Area / Ward", _missionPreviewData.ward],
+              ["Date", _missionPreviewData.date],
+              ["Location", _missionPreviewData.location],
+              ["Slots", String(_missionPreviewData.total)],
+              ["Department", _missionPreviewData.nodalDepartment],
+              ["Coordinator", _missionPreviewData.coordinator],
+              ["Impact", _missionPreviewData.impact],
+              ["Description", _missionPreviewData.desc],
+            ].map(([k,v]) => `<tr style="border-bottom:1px solid var(--border)">
+              <td style="padding:7px 10px;font-weight:600;color:var(--text-muted);width:35%">${k}</td>
+              <td style="padding:7px 10px">${escapeHtml(v||"—")}</td>
+            </tr>`).join("")}
+          </table>`;
+        overlay.classList.add("active");
+        return;
+      }
+      await _doSubmitMission(event.target);
+    }
+
+    async function confirmPostMission() {
+      const overlay = document.getElementById("missionPreviewModal");
+      if (overlay) overlay.classList.remove("active");
+      await _doSubmitMission(document.getElementById("postMissionForm"));
+    }
+
+    async function _doSubmitMission(formEl) {
+      if (!_missionPreviewData) return;
+      const { editMissionId, ...body } = _missionPreviewData;
       try {
         await apiRequest(editMissionId ? `/api/admin/missions/${editMissionId}/update` : "/api/admin/missions", {
           method: "POST",
-          body: JSON.stringify({
-            category,
-            ward: document.getElementById("pmWard").value.trim(),
-            title: document.getElementById("pmTitle").value.trim(),
-            desc: document.getElementById("pmDescription").value.trim(),
-            date: missionDate,
-            dateStart: pmDateStart,
-            dateEnd: pmDateEnd,
-            location: document.getElementById("pmLocation").value.trim(),
-            nodalDepartment,
-            coordinator: document.getElementById("pmCoordinator").value.trim(),
-            duration: assembleMissionDuration("pm"),
-            total: slots,
-            status: "open",
-            age: "16+",
-            impact: document.getElementById("pmImpact").value.trim() || (state.lang === "hi" ? "अभी शुरू हुआ" : "Just launched")
-          })
+          body: JSON.stringify(body)
         });
-        event.target.reset();
-        delete event.target.dataset.editMissionId;
+        formEl.reset();
+        delete formEl.dataset.editMissionId;
         toggleDepartmentOtherField("pmDepartment", "pmDepartmentOtherGroup", "pmDepartmentOther");
         initTimeSelects();
         ["pmTitle","pmDescription","pmImpact"].forEach((id) => document.getElementById(id)?.dispatchEvent(new Event("input")));
+        _missionPreviewData = null;
         await refreshPortalData();
         switchAdminTab("overview");
         showToast(state.lang === "hi" ? (editMissionId ? "अभियान अपडेट हो गया।" : "नया अभियान पोस्ट हो गया।") : (editMissionId ? "Mission updated successfully." : "New mission posted successfully."), "🚀");
@@ -17061,7 +17318,7 @@
     let _checkInGps = null; // { lat, lng } or null
 
     function _checkInShowStep(n) {
-      [1, 2, 3].forEach((s) => {
+      [1, 2, 3, 4].forEach((s) => {
         const el = document.getElementById(`checkInStep${s}`);
         if (el) el.style.display = s === n ? "" : "none";
       });
@@ -17207,13 +17464,25 @@
         }
         if (data.alreadyCheckedIn) {
           showToast(`Already checked in for: ${data.missionTitle}`, "✅");
+          try { window.localStorage.setItem("janprayasLastCheckinPhone", phone); } catch (err) {}
+          closeCheckInModal();
         } else if (data.pendingReview) {
-          showToast(`Attendance submitted for review — admin will verify your selfie shortly.`, "⏳");
+          try { window.localStorage.setItem("janprayasLastCheckinPhone", phone); } catch (err) {}
+          _checkInShowStep(4);
+          const s4 = document.getElementById("checkInStep4");
+          if (s4) s4.innerHTML = `
+            <div style="background:#FEF3C7;border:2px solid #F59E0B;border-radius:14px;padding:22px 20px;text-align:center">
+              <div style="font-size:36px;margin-bottom:10px">⏳</div>
+              <div style="font-weight:800;font-size:16px;color:#92400E;margin-bottom:6px">समीक्षाधीन / Under Review</div>
+              <div style="font-size:13px;color:#78350F;margin-bottom:12px">आपकी उपस्थिति दर्ज कर ली गई है।<br>Your attendance has been submitted for review — an admin will verify your selfie shortly.</div>
+              <div style="font-size:12px;color:#92400E;background:#FFFBEB;border-radius:8px;padding:8px 12px;margin-bottom:14px">Mission: <strong>${escapeHtml(data.missionTitle || "")}</strong></div>
+              <button class="btn btn-primary" type="button" onclick="closeCheckInModal()" style="width:100%">ठीक है / OK</button>
+            </div>`;
         } else {
           showToast(`Attendance confirmed for: ${data.missionTitle}!`, "✅");
+          try { window.localStorage.setItem("janprayasLastCheckinPhone", phone); } catch (err) {}
+          closeCheckInModal();
         }
-        try { window.localStorage.setItem("janprayasLastCheckinPhone", phone); } catch (err) {}
-        closeCheckInModal();
       } catch (e) {
         errEl.textContent = e?.message || "Something went wrong. Please try again.";
       }
