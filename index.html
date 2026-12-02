@@ -6041,6 +6041,13 @@
         </div>
 
         <div class="admin-pane" id="adminPaneAiqueue">
+          <div class="panel-card" style="margin-bottom:16px">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+              <h3 style="margin:0">🔑 AI Connection Status</h3>
+              <button class="btn btn-soft" type="button" id="geminiTestBtn" onclick="testGeminiConnection()">Test Connection</button>
+            </div>
+            <div id="geminiTestResult" style="font-size:13px;color:var(--muted)">Click "Test Connection" to verify the Google Gemini API key is working.</div>
+          </div>
           <div class="panel-card">
             <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
               <h3 style="margin:0">🤖 AI Moderation Queue</h3>
@@ -16091,6 +16098,31 @@
       state.lang = state.lang === "en" ? "hi" : "en";
       renderAll();
       persistState();
+    }
+
+    async function testGeminiConnection() {
+      const btn = document.getElementById("geminiTestBtn");
+      const result = document.getElementById("geminiTestResult");
+      btn.disabled = true;
+      btn.textContent = "Testing…";
+      result.textContent = "Sending test request to Gemini…";
+      result.style.color = "var(--muted)";
+      try {
+        const data = await apiRequest("/api/admin/test-gemini");
+        if (data.ok) {
+          result.innerHTML = `✅ <strong>Working!</strong> Gemini replied: "<em>${escapeHtml(data.reply || "")}</em>"`;
+          result.style.color = "var(--green, #16a34a)";
+        } else {
+          result.innerHTML = `❌ <strong>Failed</strong> — ${escapeHtml(data.error || "Unknown error")}${data.httpStatus ? ` (HTTP ${data.httpStatus})` : ""}`;
+          result.style.color = "var(--danger, #dc2626)";
+        }
+      } catch (e) {
+        result.innerHTML = `❌ <strong>Error:</strong> ${escapeHtml(e?.message || "Request failed")}`;
+        result.style.color = "var(--danger, #dc2626)";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Test Connection";
+      }
     }
 
     function toggleBypassPanel() {
