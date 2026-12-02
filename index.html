@@ -5652,23 +5652,45 @@
 
         <!-- Analytics pane -->
         <div class="admin-pane" id="adminPaneAnalytics">
-          <h3 class="form-card-title" style="font-size:20px;margin-bottom:16px">Platform Analytics</h3>
+          <h3 class="form-card-title" style="font-size:20px;margin-bottom:4px">Platform Analytics</h3>
+          <p style="color:var(--muted);font-size:13px;margin-bottom:16px">Live portal activity — registrations, attendance, mission health, and fraud indicators.</p>
           <div id="analyticsGrid" class="admin-grid" style="margin-bottom:20px"></div>
+
+          <div class="panel-card" style="margin-bottom:16px">
+            <h4 style="margin-bottom:10px;font-size:15px">🚨 Alerts &amp; Surveillance</h4>
+            <div id="analyticsAlerts"></div>
+          </div>
+
+          <div class="panel-card" style="margin-bottom:16px">
+            <h4 style="margin-bottom:10px;font-size:15px">📅 Daily Activity — Last 30 Days</h4>
+            <div id="analyticsDailyChart"></div>
+          </div>
+
           <div class="admin-two-col">
             <div class="panel-card">
               <h4 style="margin-bottom:12px;font-size:15px">Missions by Category</h4>
               <div id="analyticsByCategory"></div>
             </div>
             <div class="panel-card">
-              <h4 style="margin-bottom:12px;font-size:15px">Top 5 Missions by Participation</h4>
-              <div id="analyticsTopMissions"></div>
+              <h4 style="margin-bottom:12px;font-size:15px">🏅 Top Volunteers by Attendance</h4>
+              <div id="analyticsTopVols"></div>
             </div>
           </div>
           <div class="admin-two-col" style="margin-top:16px">
             <div class="panel-card">
+              <h4 style="margin-bottom:12px;font-size:15px">Top 5 Missions by Participation</h4>
+              <div id="analyticsTopMissions"></div>
+            </div>
+            <div class="panel-card">
               <h4 style="margin-bottom:12px;font-size:15px">Volunteers by Ward / Area</h4>
               <div id="analyticsVolunteersByWard"></div>
             </div>
+          </div>
+          <div class="panel-card" style="margin-top:16px">
+            <h4 style="margin-bottom:12px;font-size:15px">📋 Recent Missions (Last 20)</h4>
+            <div style="overflow-x:auto"><div id="analyticsRecentMissions"></div></div>
+          </div>
+          <div class="admin-two-col" style="margin-top:16px">
             <div class="panel-card">
               <h4 style="margin-bottom:12px;font-size:15px">Monthly Registrations (Last 12 months)</h4>
               <div id="analyticsMonthly"></div>
@@ -10185,6 +10207,8 @@
                 <div class="showcase-actions">
                   <button class="showcase-action-btn" type="button" onclick="cheerStory(${story.id})">👏 ${story.likes}</button>
                   <button class="showcase-action-btn" type="button" onclick="openCommentsModal(${story.id})">💬 ${story.comments.length}</button>
+                  ${isAdmin && story.status === "pending" ? `<button class="showcase-action-btn" type="button" style="color:#166534;background:#DCFCE7" onclick="adminReviewStoryAction(${story.id},'approved')">✅ Approve</button>` : ""}
+                  ${isAdmin && story.status === "pending" ? `<button class="showcase-action-btn" type="button" style="color:#B91C1C;background:#FEE2E2" onclick="adminReviewStoryAction(${story.id},'rejected')">❌ Reject</button>` : ""}
                   ${isAdmin ? `<button class="showcase-action-btn" type="button" style="color:#B91C1C" onclick="adminDeleteStoryPrompt(${story.id})">🗑️ ${state.lang === "hi" ? "हटाएँ" : "Delete"}</button>` : ""}
                 </div>
               </div>
@@ -10230,6 +10254,17 @@
           }
         }
       });
+    }
+
+    async function adminReviewStoryAction(storyId, status) {
+      try {
+        await apiRequest(`/api/admin/stories/${storyId}/review`, { method: "POST", body: JSON.stringify({ status }) });
+        showToast(status === "approved" ? "Story approved and published." : "Story rejected.", status === "approved" ? "✅" : "❌");
+        await refreshPortalData();
+        renderStories();
+      } catch (error) {
+        handleRequestError(error);
+      }
     }
 
     // ── Organizational Showcase ───────────────────────────────────────────────
@@ -14980,6 +15015,7 @@
           { key: "pendingOrgs", label: "Organization Approvals Pending", icon: "🏢", tab: "organizations", zero: "No pending org approvals" },
           { key: "completionRequests", label: "Mission Completion Requests", icon: "✅", tab: "missions", zero: "No completion requests" },
           { key: "aiQueueItems", label: "AI Queue Items", icon: "🤖", tab: "aiqueue", zero: "AI queue is clear" },
+          { key: "pendingStories", label: "Stories Awaiting Review", icon: "📸", tab: "overview", zero: "No pending stories" },
           { key: "newFeedback", label: "New Public Feedback", icon: "📣", tab: "publicfeedback", zero: "No new feedback" }
         ];
         const hasAction = d.totalActionItems > 0;
@@ -15035,8 +15071,8 @@
     }
 
     function renderAiQueue(data, el) {
-      const { flaggedMissions = [], hiddenComments = [], orgsWithRecommendation = [], attendanceFlags = [] } = data;
-      const total = flaggedMissions.length + hiddenComments.length + orgsWithRecommendation.length + attendanceFlags.length;
+      const { flaggedMissions = [], hiddenComments = [], orgsWithRecommendation: allPendingOrgs = [], attendanceFlags = [] } = data;
+      const total = flaggedMissions.length + hiddenComments.length + allPendingOrgs.length + attendanceFlags.length;
       if (total === 0) {
         el.innerHTML = `<div style="text-align:center;padding:32px;color:var(--text-muted)">✅ Queue is clear — no items need review.</div>`;
         return;
@@ -15073,16 +15109,21 @@
           </div>`).join("");
       }
 
-      if (orgsWithRecommendation.length) {
-        html += `<h4 style="margin:16px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">Organization Review Hints (${orgsWithRecommendation.length})</h4>`;
-        html += orgsWithRecommendation.map(o => {
-          const color = o.ai_recommendation==='approve'?'#166534':o.ai_recommendation==='suspicious'?'#DC2626':'#B45309';
-          const bg = o.ai_recommendation==='approve'?'#DCFCE7':o.ai_recommendation==='suspicious'?'#FEE2E2':'#FEF3C7';
+      if (allPendingOrgs.length) {
+        html += `<h4 style="margin:16px 0 10px;font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)">Pending Organizations (${allPendingOrgs.length})</h4>`;
+        html += allPendingOrgs.map(o => {
+          const hasAi = o.ai_recommendation && !o.needs_review;
+          const color = hasAi ? (o.ai_recommendation==='approve'?'#166534':o.ai_recommendation==='suspicious'?'#DC2626':'#B45309') : '#92400E';
+          const bg = hasAi ? (o.ai_recommendation==='approve'?'#DCFCE7':o.ai_recommendation==='suspicious'?'#FEE2E2':'#FEF3C7') : '#FEF3C7';
+          const badge = hasAi ? `🤖 ${o.ai_recommendation?.toUpperCase()}: ${escapeHtml(o.ai_recommendation_reason||'')}` : `⏳ Awaiting Admin Review`;
           return `<div style="background:var(--card-bg,#fff);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:10px">
-            <div style="font-weight:700;font-size:14px">${escapeHtml(o.name)} <span style="font-size:11px;font-weight:400;color:var(--text-muted)">@${escapeHtml(o.username)}</span></div>
-            <div style="font-size:12px;color:var(--text-muted);margin:4px 0">${escapeHtml((o.description||'').slice(0,120))}</div>
-            <div style="font-size:12px;background:${bg};color:${color};border-radius:6px;padding:6px 10px;margin:6px 0">🤖 ${o.ai_recommendation?.toUpperCase()}: ${escapeHtml(o.ai_recommendation_reason||'')}</div>
-            <button class="btn btn-soft" style="font-size:12px;padding:4px 12px;margin-top:6px" type="button" onclick="aiQueueAction('org',${o.id},'dismiss')">Dismiss Hint</button>
+            <div style="font-weight:700;font-size:14px">${escapeHtml(o.name)} <span style="font-size:11px;font-weight:400;color:var(--text-muted)">@${escapeHtml(o.username||'')}</span></div>
+            <div style="font-size:12px;color:var(--text-muted);margin:4px 0">${escapeHtml((o.description||'').slice(0,120))} · ${escapeHtml(o.contact_phone||'')}</div>
+            <div style="font-size:12px;background:${bg};color:${color};border-radius:6px;padding:6px 10px;margin:6px 0">${badge}</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+              <button class="btn btn-primary" style="font-size:12px;padding:4px 12px" type="button" onclick="switchAdminTab('organizations')">Go to Orgs</button>
+              ${!hasAi ? '' : `<button class="btn btn-soft" style="font-size:12px;padding:4px 12px" type="button" onclick="aiQueueAction('org',${o.id},'dismiss')">Dismiss Hint</button>`}
+            </div>
           </div>`;
         }).join("");
       }
@@ -16855,6 +16896,78 @@
           ? `<table class="volunteer-table" style="font-size:13px"><thead><tr><th>Month</th><th>New Volunteers</th></tr></thead><tbody>${
               data.monthlyRegistrations.map((r) => `<tr><td>${escapeHtml(r.month)}</td><td>${r.count}</td></tr>`).join("")
             }</tbody></table>` : "<p style='color:var(--muted);font-size:13px'>No registration data yet.</p>";
+
+        // Extended analytics
+        document.getElementById("analyticsGrid").innerHTML = [
+          { label: "Total Volunteers", value: data.totalVolunteers, emoji: "👥" },
+          { label: "Total Missions", value: data.totalMissions, emoji: "🎯" },
+          { label: "Completed Missions", value: data.completedMissions, emoji: "✅" },
+          { label: "Open Now", value: data.openMissions ?? 0, emoji: "🟢" },
+          { label: "Orgs Active", value: data.totalOrgs ?? 0, emoji: "🏢" },
+          { label: "Total Participations", value: data.totalParticipations, emoji: "🙌" },
+          { label: "Attended (verified)", value: data.totalAttended ?? 0, emoji: "🏅" },
+          { label: "Certificates Issued", value: data.totalCerts ?? 0, emoji: "🎓" },
+          { label: "Completion Rate", value: `${data.completionRate}%`, emoji: "📊" },
+          { label: "Avg Feedback Rating", value: data.avgFeedbackRating ? `${data.avgFeedbackRating}/5` : "—", emoji: "⭐" },
+          { label: "Pending Requests", value: data.pendingRequests, emoji: "⏳" },
+        ].map((s) => `
+          <div class="stat-chip">
+            <div style="font-size:22px">${s.emoji}</div>
+            <div class="stat-num">${s.value}</div>
+            <div class="stat-label">${s.label}</div>
+          </div>
+        `).join("");
+
+        // Alerts / fraud indicators
+        const alerts = data.alerts || {};
+        const alertsEl = document.getElementById("analyticsAlerts");
+        if (alertsEl) {
+          const items = [
+            alerts.highFreqFlags > 0 ? `<span style="background:#FEE2E2;color:#B91C1C;padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600">⚠️ ${alerts.highFreqFlags} high-frequency check-in flag(s)</span>` : "",
+            alerts.rejectedCheckins > 0 ? `<span style="background:#FEF3C7;color:#92400E;padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600">🚫 ${alerts.rejectedCheckins} rejected check-in(s)</span>` : "",
+            alerts.pendingOrgsCount > 0 ? `<span style="background:#EFF6FF;color:#1D4ED8;padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600">🏢 ${alerts.pendingOrgsCount} org(s) awaiting approval</span>` : "",
+          ].filter(Boolean);
+          alertsEl.innerHTML = items.length ? `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:8px">${items.join("")}</div>` : `<p style="color:#166534;font-size:13px">✅ No suspicious activity detected.</p>`;
+        }
+
+        // Daily activity chart (last 30 days)
+        const dailyEl = document.getElementById("analyticsDailyChart");
+        if (dailyEl && data.dailyActivity?.length) {
+          const days = data.dailyActivity;
+          const maxVal = Math.max(...days.map(d => d.registrations), 1);
+          const barW = Math.max(8, Math.min(18, Math.floor(400 / days.length) - 2));
+          const svgW = days.length * (barW + 2);
+          const svgH = 80;
+          const bars = days.map((d, i) => {
+            const h = Math.round((d.registrations / maxVal) * (svgH - 16));
+            const h2 = Math.round((d.attended / maxVal) * (svgH - 16));
+            const x = i * (barW + 2);
+            return `<rect x="${x}" y="${svgH - 16 - h}" width="${barW}" height="${h}" fill="#3B82F6" opacity=".7" rx="2"/><rect x="${x}" y="${svgH - 16 - h2}" width="${barW}" height="${h2}" fill="#10B981" opacity=".9" rx="2"/>`;
+          }).join("");
+          dailyEl.innerHTML = `<div style="overflow-x:auto"><svg width="${svgW}" height="${svgH}" style="display:block"><g>${bars}</g><line x1="0" y1="${svgH-16}" x2="${svgW}" y2="${svgH-16}" stroke="var(--border)" stroke-width="1"/></svg><div style="font-size:11px;color:var(--text-muted);margin-top:4px"><span style="display:inline-block;width:10px;height:10px;background:#3B82F6;border-radius:2px;margin-right:4px"></span>Registrations <span style="display:inline-block;width:10px;height:10px;background:#10B981;border-radius:2px;margin:0 4px 0 10px"></span>Attended</div></div>`;
+        } else if (dailyEl) {
+          dailyEl.innerHTML = `<p style="color:var(--text-muted);font-size:13px">No activity data in the last 30 days.</p>`;
+        }
+
+        // Top volunteers
+        const topVolsEl = document.getElementById("analyticsTopVols");
+        if (topVolsEl) {
+          topVolsEl.innerHTML = (data.topVolunteers||[]).length
+            ? `<table class="volunteer-table" style="font-size:13px"><thead><tr><th>#</th><th>Volunteer</th><th>Attended</th></tr></thead><tbody>${
+                (data.topVolunteers||[]).map((v, i) => `<tr><td style="color:var(--text-muted)">${i+1}</td><td>${escapeHtml(v.name)}</td><td style="font-weight:700">${v.attended}</td></tr>`).join("")
+              }</tbody></table>`
+            : `<p style="color:var(--text-muted);font-size:13px">No attendance data yet.</p>`;
+        }
+
+        // Recent missions
+        const recentEl = document.getElementById("analyticsRecentMissions");
+        if (recentEl) {
+          recentEl.innerHTML = (data.recentMissions||[]).length
+            ? `<table class="volunteer-table" style="font-size:12px"><thead><tr><th>Mission</th><th>Category</th><th>Reg</th><th>Attended</th><th>Status</th></tr></thead><tbody>${
+                (data.recentMissions||[]).map(m => `<tr><td>${escapeHtml(m.title)}</td><td style="color:var(--text-muted)">${escapeHtml(m.category||'')}</td><td>${m.regs}</td><td>${m.attended}</td><td><span style="font-size:11px;padding:2px 7px;border-radius:4px;background:${m.status==='completed'?'#DCFCE7':m.status==='open'?'#DBEAFE':'#F3F4F6'};color:${m.status==='completed'?'#166534':m.status==='open'?'#1D4ED8':'#374151'}">${m.status}</span></td></tr>`).join("")
+              }</tbody></table>`
+            : `<p style="color:var(--text-muted);font-size:13px">No missions yet.</p>`;
+        }
       } catch (e) { handleRequestError(e); }
     }
 

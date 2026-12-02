@@ -1214,6 +1214,10 @@ try { db.exec(`CREATE TABLE IF NOT EXISTS whatsapp_notifications (
   created_at TEXT NOT NULL
 )`); } catch(e) {}
 
+try { db.exec("ALTER TABLE announcements ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'"); } catch(e) {}
+try { db.exec("ALTER TABLE announcements ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0"); } catch(e) {}
+try { db.exec("ALTER TABLE stories ADD COLUMN status TEXT NOT NULL DEFAULT 'approved'"); } catch(e) {}
+
 // ── AI Moderation ─────────────────────────────────────────────────────────────
 
 async function callClaude(system, user, maxTokens = 256) {
@@ -1456,6 +1460,15 @@ function getAiQueue() {
     ORDER BY created_at DESC LIMIT 20
   `).all();
 
+  const orgsAwaitingReview = db.prepare(`
+    SELECT id, name, username, description, contact_phone, contact_email, status, created_at
+    FROM organizations WHERE status='pending' AND (ai_recommendation IS NULL OR ai_recommendation='')
+    ORDER BY created_at ASC LIMIT 20
+  `).all().map(o => ({ ...o, ai_recommendation: null, ai_recommendation_reason: "No AI review yet — pending manual approval.", needs_review: true }));
+
+  const orgIdsSeen = new Set(orgsWithRecommendation.map(o => o.id));
+  const allPendingOrgs = [...orgsWithRecommendation, ...orgsAwaitingReview.filter(o => !orgIdsSeen.has(o.id))];
+
   const attendanceFlags = db.prepare(`
     SELECT id, title, date, location, ward, actual_turnout, total, category,
            ai_attendance_flag, ai_attendance_reason
@@ -1463,7 +1476,7 @@ function getAiQueue() {
     ORDER BY created_at DESC LIMIT 20
   `).all();
 
-  return { flaggedMissions, hiddenComments: [...hiddenStoryComments, ...hiddenDiscussions, ...hiddenOrgComments], orgsWithRecommendation, attendanceFlags };
+  return { flaggedMissions, hiddenComments: [...hiddenStoryComments, ...hiddenDiscussions, ...hiddenOrgComments], orgsWithRecommendation: allPendingOrgs, attendanceFlags };
 }
 
 function handleAiQueueAction(body, admin) {
@@ -2021,6 +2034,13 @@ const server = http.createServer(async (req, res) => {
       const admin = requireAdmin(req);
       const storyId = Number(url.pathname.split("/")[4]);
       return sendJson(res, 200, adminDeleteStory(storyId, admin));
+    }
+
+    if (req.method === "POST" && /^\/api\/admin\/stories\/\d+\/review$/.test(url.pathname)) {
+      const admin = requireAdmin(req);
+      const body = await readJsonBody(req);
+      const storyId = Number(url.pathname.split("/")[4]);
+      return sendJson(res, 200, adminReviewStory(storyId, body, admin));
     }
 
     if (req.method === "POST" && /^\/api\/admin\/stories\/photos\/\d+\/delete$/.test(url.pathname)) {
@@ -3008,6 +3028,32 @@ async function generateAndBroadcastMissionCompletion(missionId) {
   broadcastWhatsApp("mission_completed", missionId, message).catch(e => console.error("[WhatsApp]", e.message));
 }
 
+async function autoGenerateMissionAnnouncement(missionId) {
+  const mission = db.prepare("SELECT m.*, o.name AS org_name FROM missions m LEFT JOIN organizations o ON o.id=m.org_id WHERE m.id=?").get(missionId);
+  if (!mission) return;
+  const existing = db.prepare("SELECT id FROM announcements WHERE source='auto_mission' AND source_id=?").get(missionId);
+  if (existing) return;
+  const orgLabel = mission.org_name ? ` | ${mission.org_name}` : "";
+  const dateLabel = mission.date_start || mission.date || "";
+  const loc = mission.location || mission.ward || "Dhamtari";
+  let text = `${mission.emoji || "🌟"} ${mission.title} — ${dateLabel} at ${loc}${orgLabel}`;
+  if (process.env.GOOGLE_API_KEY) {
+    const aiText = await callGeminiRaw(
+      "You write short, punchy one-line announcements for civic mission activities in Dhamtari district, Chhattisgarh. Max 120 characters. Include the mission name, date, and location. No quotation marks. Use an emoji at the start. Reply with ONLY the announcement text, nothing else.",
+      `Mission: ${mission.title}\nDate: ${dateLabel}\nLocation: ${loc}\nOrganizer: ${mission.org_name || "JanPrayas"}\nCategory: ${mission.category || "Community"}`
+    );
+    if (aiText && typeof aiText === "string" && aiText.length > 10 && aiText.length <= 200) {
+      text = aiText.trim().replace(/^["']|["']$/g, "");
+    }
+  }
+  db.prepare("INSERT INTO announcements (text, source, source_id, created_at) VALUES (?,?,?,?)").run(text, "auto_mission", missionId, isoNow());
+  const autoCount = db.prepare("SELECT COUNT(*) n FROM announcements WHERE source='auto_mission'").get().n;
+  if (autoCount > 10) {
+    const oldest = db.prepare("SELECT id FROM announcements WHERE source='auto_mission' ORDER BY created_at ASC LIMIT ?").all(autoCount - 10);
+    oldest.forEach(r => db.prepare("DELETE FROM announcements WHERE id=?").run(r.id));
+  }
+}
+
 server.listen(PORT, () => {
   console.log(`JanPrayas portal running on http://localhost:${PORT}`);
   if (ALLOWED_ORIGIN === "*") {
@@ -3706,7 +3752,7 @@ function buildBootstrapPayload(isAdmin = false) {
   const discussionStmt = db.prepare("SELECT id, name, text, time_label FROM mission_discussions WHERE mission_id = ? AND ai_hidden = 0 ORDER BY id DESC");
   const photoStmt = db.prepare("SELECT id, photo_data, caption, uploaded_by, created_at FROM mission_photos WHERE mission_id = ? ORDER BY id ASC");
   const fundRows = [];
-  const storyRows = db.prepare("SELECT * FROM stories WHERE is_demo = ? ORDER BY id DESC").all(demoFlag);
+  const storyRows = db.prepare("SELECT * FROM stories WHERE is_demo = ? AND status = 'approved' ORDER BY id DESC").all(demoFlag);
   const storyCommentStmt = db.prepare("SELECT id, name, text, time_label FROM story_comments WHERE story_id = ? AND ai_hidden = 0 ORDER BY id ASC");
   const storyPhotoStmt = db.prepare("SELECT id, photo_data FROM story_photos WHERE story_id = ? ORDER BY id ASC");
   const organizationRows = db.prepare("SELECT * FROM organizations WHERE status = 'approved' ORDER BY id DESC").all();
@@ -4483,8 +4529,8 @@ function createStory(body) {
 
   const result = db.prepare(`
     INSERT INTO stories (
-      contributor, initials, color, role, title, story, bg, emoji, tags_json, likes, image_url, date_label, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      contributor, initials, color, role, title, story, bg, emoji, tags_json, likes, image_url, date_label, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     contributor,
     buildInitials(contributor),
@@ -4498,6 +4544,7 @@ function createStory(body) {
     0,
     coverImage,
     displayDate(),
+    "pending",
     isoNow()
   );
   const newStoryId = Number(result.lastInsertRowid);
@@ -5448,6 +5495,15 @@ function adminDeleteStoryComment(storyId, commentId, admin) {
   return { ok: true };
 }
 
+function adminReviewStory(storyId, body, admin) {
+  ensureRowExists("stories", storyId, "Story not found.");
+  const status = String(body.status || "").trim();
+  if (!["approved", "rejected"].includes(status)) throw publicError(400, "Invalid status.");
+  db.prepare("UPDATE stories SET status=? WHERE id=?").run(status, storyId);
+  writeAuditLog(`${status}_story`, "story", storyId, `Story ${status} by ${admin?.name || "admin"}`);
+  return { ok: true };
+}
+
 function adminDeleteMissionDiscussion(missionId, discussionId, admin) {
   ensureRowExists("missions", missionId, "Mission not found.");
   assertMissionScope(admin, missionId);
@@ -5540,6 +5596,7 @@ function reviewMissionRequest(missionId, body, admin) {
   writeAuditLog(`${approvalStatus}_mission`, "mission", missionId, `Mission ${approvalStatus} by ${admin ? admin.name : "admin"}, dept: ${nodalDepartment}`);
   if (approvalStatus === "approved") {
     generateAndBroadcastMissionAnnouncement(missionId).catch(e => console.error("[WhatsApp mission]", e.message));
+    autoGenerateMissionAnnouncement(missionId).catch(e => console.error("[AutoAnnounce]", e.message));
   }
   return { ok: true };
 }
@@ -6110,6 +6167,43 @@ function buildAnalytics() {
 
   const avgRating = db.prepare("SELECT AVG(rating) AS avg FROM mission_feedback").get().avg;
 
+  const totalOrgs = db.prepare("SELECT COUNT(*) AS n FROM organizations WHERE status='approved'").get().n;
+  const totalAttended = db.prepare("SELECT COUNT(*) AS n FROM volunteer_participations WHERE attended_at IS NOT NULL").get().n;
+  const totalCerts = db.prepare("SELECT COUNT(*) AS n FROM volunteer_participations WHERE attended_at IS NOT NULL AND checkin_method IN ('qr','walkin','bypass')").get().n;
+  const openMissions = db.prepare("SELECT COUNT(*) AS n FROM missions WHERE status='open' AND approval_status='approved' AND archived_at IS NULL").get().n;
+
+  const dailyActivity = db.prepare(`
+    SELECT date(created_at) day, COUNT(*) registrations,
+           SUM(CASE WHEN attended_at IS NOT NULL THEN 1 ELSE 0 END) attended
+    FROM volunteer_participations WHERE created_at >= date('now','-30 days')
+    GROUP BY day ORDER BY day
+  `).all();
+
+  const topVolunteers = db.prepare(`
+    SELECT vp.name, COUNT(*) attended FROM volunteer_profiles vp
+    JOIN volunteer_participations p ON p.volunteer_profile_id=vp.id
+    WHERE p.attended_at IS NOT NULL GROUP BY vp.id ORDER BY attended DESC LIMIT 10
+  `).all();
+
+  const topOrgs = db.prepare(`
+    SELECT o.name, COUNT(m.id) missions FROM organizations o
+    LEFT JOIN missions m ON m.org_id=o.id AND m.archived_at IS NULL
+    WHERE o.status='approved' GROUP BY o.id ORDER BY missions DESC LIMIT 10
+  `).all();
+
+  const recentMissions = db.prepare(`
+    SELECT m.title, m.status, m.date_start, m.location, m.category,
+           (SELECT COUNT(*) FROM volunteer_participations WHERE mission_id=m.id) regs,
+           (SELECT COUNT(*) FROM volunteer_participations WHERE mission_id=m.id AND attended_at IS NOT NULL) attended
+    FROM missions m WHERE m.archived_at IS NULL ORDER BY m.created_at DESC LIMIT 20
+  `).all();
+
+  const checkinMethods = db.prepare("SELECT checkin_method, COUNT(*) n FROM volunteer_participations GROUP BY checkin_method").all();
+
+  const highFreqFlags = db.prepare("SELECT COUNT(*) n FROM volunteer_participations WHERE ai_flag='high_frequency'").get().n;
+  const rejectedCheckins = db.prepare("SELECT COUNT(*) n FROM volunteer_participations WHERE checkin_method='rejected'").get().n;
+  const pendingOrgsCount = db.prepare("SELECT COUNT(*) n FROM organizations WHERE status='pending'").get().n;
+
   return {
     totalVolunteers,
     totalMissions,
@@ -6121,7 +6215,17 @@ function buildAnalytics() {
     byCategory,
     top5Missions,
     volunteersByWard,
-    monthlyRegistrations
+    monthlyRegistrations,
+    totalOrgs,
+    totalAttended,
+    totalCerts,
+    openMissions,
+    dailyActivity,
+    topVolunteers,
+    topOrgs,
+    recentMissions,
+    checkinMethods,
+    alerts: { highFreqFlags, rejectedCheckins, pendingOrgsCount }
   };
 }
 
@@ -6783,6 +6887,7 @@ function getTodaySummary() {
     db.prepare("SELECT COUNT(*) AS n FROM mission_discussions WHERE ai_hidden=1").get().n;
   const newFeedback = db.prepare("SELECT COUNT(*) AS n FROM public_feedback WHERE status='new'").get().n;
   const completionRequests = db.prepare("SELECT COUNT(*) AS n FROM missions WHERE completion_requested=1 AND status!='completed' AND archived_at IS NULL").get().n;
+  const pendingStories = db.prepare("SELECT COUNT(*) AS n FROM stories WHERE status='pending'").get().n;
 
   const recentActivity = db.prepare(`
     SELECT vp.volunteer_profile_id, vp.checkin_method, vp.created_at, m.title AS mission_title, m.ward
@@ -6798,7 +6903,8 @@ function getTodaySummary() {
     aiQueueItems,
     newFeedback,
     completionRequests,
-    totalActionItems: pendingCheckins + pendingCommunityMissions + pendingOrgs + newFeedback + completionRequests,
+    pendingStories,
+    totalActionItems: pendingCheckins + pendingCommunityMissions + pendingOrgs + newFeedback + completionRequests + pendingStories,
     recentActivity
   };
 }
