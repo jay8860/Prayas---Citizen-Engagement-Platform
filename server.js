@@ -20,6 +20,10 @@ const DISTRICT_NAME = process.env.PRAYAS_DISTRICT_NAME || "Your District";
 const STATE_NAME = process.env.PRAYAS_STATE_NAME || "Your State";
 const STATE_ABBR = process.env.PRAYAS_STATE_ABBR || "ST";
 
+// ── Gemini AI ────────────────────────────────────────────────────────────────
+// Override with GOOGLE_GEMINI_MODEL env var if Google releases a newer model.
+const GEMINI_MODEL = process.env.GOOGLE_GEMINI_MODEL || "gemini-2.0-flash";
+
 // ── Email (Gmail SMTP via nodemailer) ────────────────────────────────────────
 // Set PRAYAS_GMAIL_USER and PRAYAS_GMAIL_APP_PASSWORD to enable email features.
 // Generate an App Password at: myaccount.google.com → Security → App Passwords
@@ -1188,7 +1192,7 @@ async function callClaude(system, user, maxTokens = 256) {
   if (!apiKey) return null;
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1215,7 +1219,7 @@ async function callGeminiRaw(system, user, maxTokens = 300) {
   if (!apiKey) return null;
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1247,7 +1251,7 @@ async function callGeminiVision(imageDataUrl, prompt, maxTokens = 100) {
   if (!m) return null;
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -1743,7 +1747,7 @@ const server = http.createServer(async (req, res) => {
       if (!apiKey) return sendJson(res, 200, { ok: false, error: "GOOGLE_API_KEY env var is not set" });
       try {
         const testRes = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`,
           {
             method: "POST",
             headers: { "content-type": "application/json" },
