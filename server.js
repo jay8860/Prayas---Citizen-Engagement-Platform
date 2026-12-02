@@ -1086,6 +1086,7 @@ try { db.exec("ALTER TABLE admin_users ADD COLUMN can_export_data INTEGER NOT NU
 try { db.exec("ALTER TABLE volunteer_participations ADD COLUMN ai_flag TEXT NOT NULL DEFAULT ''"); } catch(e) {}
 try { db.exec("ALTER TABLE admin_users ADD COLUMN can_float_missions INTEGER NOT NULL DEFAULT 1"); } catch(e) {}
 try { db.exec("ALTER TABLE organizations ADD COLUMN password_hint TEXT NOT NULL DEFAULT ''"); } catch(e) {}
+try { db.exec("ALTER TABLE organizations ADD COLUMN description TEXT NOT NULL DEFAULT ''"); } catch(e) {}
 try { db.exec("ALTER TABLE volunteer_profiles ADD COLUMN profile_photo TEXT NOT NULL DEFAULT ''"); } catch(e) {}
 try {
   db.exec(`
@@ -1461,7 +1462,7 @@ function getAiQueue() {
   `).all();
 
   const orgsAwaitingReview = db.prepare(`
-    SELECT id, name, username, description, contact_phone, contact_email, status, created_at
+    SELECT id, name, username, contact_phone, contact_email, status, created_at
     FROM organizations WHERE status='pending' AND (ai_recommendation IS NULL OR ai_recommendation='')
     ORDER BY created_at ASC LIMIT 20
   `).all().map(o => ({ ...o, ai_recommendation: null, ai_recommendation_reason: "No AI review yet — pending manual approval.", needs_review: true }));
