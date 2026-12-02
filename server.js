@@ -2384,6 +2384,185 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, buildAnalytics());
     }
 
+    if (req.method === "GET" && url.pathname === "/api/admin/analytics-report") {
+      requireAdmin(req);
+      const d = buildAnalytics();
+      const reportDate = new Date().toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Kolkata" });
+
+      function svgBar(items, valueKey, labelKey, color = "#1B3A6B", maxWidth = 300) {
+        if (!items.length) return "<em style='color:#888;font-size:13px'>No data</em>";
+        const maxVal = Math.max(...items.map(r => r[valueKey] || 0), 1);
+        return items.map(r => {
+          const val = r[valueKey] || 0;
+          const w = Math.round((val / maxVal) * maxWidth);
+          const label = String(r[labelKey] || "").slice(0, 30);
+          return `<div style="display:flex;align-items:center;gap:8px;margin-bottom:7px;font-size:13px">
+            <div style="width:140px;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#333">${label}</div>
+            <div style="background:${color};height:20px;width:${w}px;min-width:2px;border-radius:3px"></div>
+            <div style="color:#555;font-weight:600">${val}</div>
+          </div>`;
+        }).join("");
+      }
+
+      function statusBadge(s) {
+        const map = { open: "#16a34a", completed: "#1B3A6B", upcoming: "#d97706", full: "#dc2626", closed: "#6b7280" };
+        return `<span style="background:${map[s]||"#888"};color:#fff;border-radius:99px;padding:2px 8px;font-size:11px;font-weight:700">${s}</span>`;
+      }
+
+      const attendanceRate = d.totalParticipations > 0 ? Math.round((d.totalAttended / d.totalParticipations) * 100) : 0;
+
+      const dailyChartH = 80, dailyChartW = 560;
+      const days = d.dailyActivity || [];
+      const maxReg = Math.max(...days.map(x => x.registrations || 0), 1);
+      const barW = days.length > 0 ? Math.floor((dailyChartW - days.length) / days.length) : 10;
+      const dailySvg = days.length ? `<svg width="100%" viewBox="0 0 ${dailyChartW} ${dailyChartH + 20}" style="max-width:100%">
+        ${days.map((d2, i) => {
+          const h = Math.round(((d2.registrations || 0) / maxReg) * dailyChartH);
+          const ha = Math.round(((d2.attended || 0) / maxReg) * dailyChartH);
+          const x = i * (barW + 1);
+          return `<rect x="${x}" y="${dailyChartH - h}" width="${barW}" height="${h}" fill="#93c5fd" rx="1"/>
+                  <rect x="${x}" y="${dailyChartH - ha}" width="${barW}" height="${ha}" fill="#1B3A6B" rx="1"/>`;
+        }).join("")}
+        <line x1="0" y1="${dailyChartH}" x2="${dailyChartW}" y2="${dailyChartH}" stroke="#e5e7eb" stroke-width="1"/>
+        <text x="0" y="${dailyChartH + 16}" font-size="10" fill="#888">${days[0]?.day || ""}</text>
+        <text x="${dailyChartW}" y="${dailyChartH + 16}" font-size="10" fill="#888" text-anchor="end">${days[days.length - 1]?.day || ""}</text>
+      </svg>` : "<em style='color:#888;font-size:13px'>No activity in last 30 days</em>";
+
+      const alertsHtml = [
+        d.alerts.pendingOrgsCount > 0 ? `<div style="background:#fef3c7;border-left:4px solid #f59e0b;padding:10px 14px;border-radius:4px;font-size:13px">⚠️ <strong>${d.alerts.pendingOrgsCount}</strong> organization(s) pending approval</div>` : "",
+        d.alerts.highFreqFlags > 0 ? `<div style="background:#fee2e2;border-left:4px solid #dc2626;padding:10px 14px;border-radius:4px;font-size:13px">🚨 <strong>${d.alerts.highFreqFlags}</strong> suspicious high-frequency check-in(s) flagged by AI</div>` : "",
+        d.alerts.rejectedCheckins > 0 ? `<div style="background:#fee2e2;border-left:4px solid #dc2626;padding:10px 14px;border-radius:4px;font-size:13px">❌ <strong>${d.alerts.rejectedCheckins}</strong> check-in(s) rejected</div>` : "",
+        d.pendingRequests > 0 ? `<div style="background:#fef3c7;border-left:4px solid #f59e0b;padding:10px 14px;border-radius:4px;font-size:13px">📋 <strong>${d.pendingRequests}</strong> community mission(s) awaiting review</div>` : "",
+        (d.alerts.pendingOrgsCount === 0 && d.alerts.highFreqFlags === 0 && d.alerts.rejectedCheckins === 0 && d.pendingRequests === 0) ? `<div style="background:#f0fdf4;border-left:4px solid #22c55e;padding:10px 14px;border-radius:4px;font-size:13px">✅ No active alerts — portal health looks good</div>` : ""
+      ].filter(Boolean).join("");
+
+      const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JanPrayas Analytics Report</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f4f6fb;color:#1a1a2e;line-height:1.5}
+  .header{background:linear-gradient(135deg,#1B3A6B 0%,#2d5aa0 100%);color:#fff;padding:28px 32px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
+  .header h1{font-size:22px;font-weight:800;letter-spacing:-0.3px}
+  .header .sub{font-size:13px;opacity:.8;margin-top:4px}
+  .header .date{text-align:right;font-size:13px;opacity:.85}
+  .container{max-width:1100px;margin:0 auto;padding:24px 16px}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;margin-bottom:28px}
+  .tile{background:#fff;border-radius:12px;padding:18px 16px;box-shadow:0 1px 4px rgba(0,0,0,.07)}
+  .tile .num{font-size:32px;font-weight:800;color:#1B3A6B}
+  .tile .lbl{font-size:12px;color:#666;margin-top:4px}
+  .tile .lbl-hi{font-size:11px;color:#999}
+  .section{background:#fff;border-radius:12px;padding:20px;box-shadow:0 1px 4px rgba(0,0,0,.07);margin-bottom:20px}
+  .section h2{font-size:15px;font-weight:700;color:#1B3A6B;margin-bottom:16px;border-bottom:2px solid #F59E0B;padding-bottom:8px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{background:#f8f9fb;padding:8px 10px;text-align:left;font-weight:600;color:#444;border-bottom:2px solid #e5e7eb}
+  td{padding:8px 10px;border-bottom:1px solid #f0f0f0}
+  tr:last-child td{border-bottom:none}
+  .two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:640px){.two-col{grid-template-columns:1fr}.tiles{grid-template-columns:repeat(2,1fr)}}
+  .legend{display:flex;gap:16px;font-size:12px;margin-top:8px}
+  .legend span{display:flex;align-items:center;gap:5px}
+  .legend .dot{width:12px;height:12px;border-radius:2px;display:inline-block}
+  .print-btn{display:inline-flex;align-items:center;gap:6px;background:#F59E0B;color:#1a1a2e;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:700;cursor:pointer;text-decoration:none}
+</style></head>
+<body>
+<div class="header">
+  <div>
+    <div style="font-size:11px;text-transform:uppercase;letter-spacing:1px;opacity:.7;margin-bottom:4px">जनप्रयास | JanPrayas</div>
+    <h1>Portal Analytics Report</h1>
+    <div class="sub">Dhamtari District Citizen Engagement Platform</div>
+  </div>
+  <div class="date">Generated: ${reportDate}<br><span style="opacity:.6;font-size:11px">Live data from production database</span></div>
+</div>
+
+<div class="container">
+
+<div class="tiles">
+  <div class="tile"><div class="num">${d.totalMissions}</div><div class="lbl">Total Missions</div><div class="lbl-hi">कुल मिशन</div></div>
+  <div class="tile"><div class="num" style="color:#16a34a">${d.completedMissions}</div><div class="lbl">Completed</div><div class="lbl-hi">पूर्ण</div></div>
+  <div class="tile"><div class="num" style="color:#2563eb">${d.openMissions}</div><div class="lbl">Open Now</div><div class="lbl-hi">अभी खुले</div></div>
+  <div class="tile"><div class="num">${d.totalVolunteers}</div><div class="lbl">Volunteers</div><div class="lbl-hi">स्वयंसेवक</div></div>
+  <div class="tile"><div class="num">${d.totalOrgs}</div><div class="lbl">Orgs Active</div><div class="lbl-hi">संगठन</div></div>
+  <div class="tile"><div class="num">${d.totalParticipations}</div><div class="lbl">Registrations</div><div class="lbl-hi">पंजीकरण</div></div>
+  <div class="tile"><div class="num" style="color:#16a34a">${d.totalAttended}</div><div class="lbl">Attended</div><div class="lbl-hi">उपस्थित</div></div>
+  <div class="tile"><div class="num" style="color:#7c3aed">${d.totalCerts}</div><div class="lbl">Certs Issued</div><div class="lbl-hi">प्रमाण पत्र</div></div>
+  <div class="tile"><div class="num">${d.completionRate}%</div><div class="lbl">Completion Rate</div><div class="lbl-hi">समापन दर</div></div>
+  <div class="tile"><div class="num">${attendanceRate}%</div><div class="lbl">Attendance Rate</div><div class="lbl-hi">उपस्थिति दर</div></div>
+</div>
+
+<div class="section">
+  <h2>⚠️ Alerts &amp; Action Items</h2>
+  <div style="display:flex;flex-direction:column;gap:8px">${alertsHtml}</div>
+</div>
+
+<div class="section">
+  <h2>📈 Daily Activity — Last 30 Days</h2>
+  ${dailySvg}
+  <div class="legend" style="margin-top:10px">
+    <span><span class="dot" style="background:#1B3A6B"></span>Attended</span>
+    <span><span class="dot" style="background:#93c5fd"></span>Registered</span>
+  </div>
+</div>
+
+<div class="two-col">
+  <div class="section">
+    <h2>🏷️ Missions by Category</h2>
+    ${svgBar(d.byCategory, "missions", "category", "#F59E0B")}
+  </div>
+  <div class="section">
+    <h2>📍 Volunteers by Area (Top 10)</h2>
+    ${svgBar(d.volunteersByWard || [], "count", "area", "#1B3A6B")}
+  </div>
+</div>
+
+<div class="two-col">
+  <div class="section">
+    <h2>🏆 Top Volunteers</h2>
+    <table><thead><tr><th>#</th><th>Name</th><th>Missions Attended</th></tr></thead><tbody>
+    ${(d.topVolunteers || []).map((v, i) => `<tr><td>${i + 1}</td><td>${v.name || "—"}</td><td><strong>${v.attended}</strong></td></tr>`).join("") || "<tr><td colspan=3 style='color:#888'>No data</td></tr>"}
+    </tbody></table>
+  </div>
+  <div class="section">
+    <h2>🏢 Top Organizations by Missions</h2>
+    <table><thead><tr><th>#</th><th>Organization</th><th>Missions</th></tr></thead><tbody>
+    ${(d.topOrgs || []).map((o, i) => `<tr><td>${i + 1}</td><td>${o.name || "—"}</td><td><strong>${o.missions}</strong></td></tr>`).join("") || "<tr><td colspan=3 style='color:#888'>No data</td></tr>"}
+    </tbody></table>
+  </div>
+</div>
+
+<div class="section">
+  <h2>🗓️ Recent Missions</h2>
+  <table><thead><tr><th>Title</th><th>Category</th><th>Date</th><th>Location</th><th>Regs</th><th>Attended</th><th>Status</th></tr></thead><tbody>
+  ${(d.recentMissions || []).map(m => `<tr>
+    <td style="font-weight:600;max-width:200px">${(m.title || "").slice(0, 50)}</td>
+    <td>${m.category || ""}</td>
+    <td style="white-space:nowrap">${m.date_start || ""}</td>
+    <td>${(m.location || "").slice(0, 25)}</td>
+    <td>${m.regs || 0}</td>
+    <td>${m.attended || 0}</td>
+    <td>${statusBadge(m.status)}</td>
+  </tr>`).join("") || "<tr><td colspan=7 style='color:#888'>No missions</td></tr>"}
+  </tbody></table>
+</div>
+
+<div class="section">
+  <h2>📊 Check-in Method Breakdown</h2>
+  ${svgBar(d.checkinMethods || [], "n", "checkin_method", "#1B3A6B")}
+</div>
+
+<div style="text-align:center;padding:20px 0;font-size:12px;color:#999">
+  JanPrayas Citizen Engagement Platform · Dhamtari, Chhattisgarh · Report generated ${reportDate}
+</div>
+
+</div>
+</body></html>`;
+
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.writeHead(200);
+      res.end(html);
+      return;
+    }
+
     // ── Data exports ──────────────────────────────────────────────────────────
     if (req.method === "GET" && url.pathname === "/api/admin/export/missions.csv") {
       requireCanExportData(req);
