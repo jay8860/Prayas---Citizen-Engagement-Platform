@@ -3955,7 +3955,7 @@ function buildBootstrapPayload(isAdmin = false) {
   const discussionStmt = db.prepare("SELECT id, name, text, time_label FROM mission_discussions WHERE mission_id = ? AND ai_hidden = 0 ORDER BY id DESC");
   const photoStmt = db.prepare("SELECT id, photo_data, caption, uploaded_by, created_at FROM mission_photos WHERE mission_id = ? ORDER BY id ASC");
   const fundRows = [];
-  const storyRows = db.prepare("SELECT * FROM stories WHERE is_demo = ? AND status = 'approved' ORDER BY id DESC").all(demoFlag);
+  const storyRows = db.prepare("SELECT * FROM stories WHERE is_demo = ? AND (status = 'approved' OR status IS NULL) ORDER BY id DESC").all(demoFlag);
   const storyCommentStmt = db.prepare("SELECT id, name, text, time_label FROM story_comments WHERE story_id = ? AND ai_hidden = 0 ORDER BY id ASC");
   const storyPhotoStmt = db.prepare("SELECT id, photo_data FROM story_photos WHERE story_id = ? ORDER BY id ASC");
   const organizationRows = db.prepare("SELECT * FROM organizations WHERE status = 'approved' ORDER BY id DESC").all();
@@ -7111,7 +7111,8 @@ function getTodaySummary() {
     db.prepare("SELECT COUNT(*) AS n FROM mission_discussions WHERE ai_hidden=1").get().n;
   const newFeedback = db.prepare("SELECT COUNT(*) AS n FROM public_feedback WHERE status='new'").get().n;
   const completionRequests = db.prepare("SELECT COUNT(*) AS n FROM missions WHERE completion_requested=1 AND status!='completed' AND archived_at IS NULL").get().n;
-  const pendingStories = db.prepare("SELECT COUNT(*) AS n FROM stories WHERE status='pending'").get().n;
+  let pendingStories = 0;
+  try { pendingStories = db.prepare("SELECT COUNT(*) AS n FROM stories WHERE status='pending'").get().n; } catch(e) {}
   const completionMissions = db.prepare(
     "SELECT id, title, completion_requested_by, completion_requested_note FROM missions WHERE completion_requested=1 AND status!='completed' AND archived_at IS NULL ORDER BY id DESC LIMIT 5"
   ).all();
