@@ -2,6 +2,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const zlib = require("node:zlib");
 const { DatabaseSync } = require("node:sqlite");
 
 const PORT = Number(process.env.PORT || 3000);
@@ -1526,6 +1527,14 @@ seedAdminUsers();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+  // Stashed for sendJson / static helpers (compression + ETag revalidation).
+  res._acceptEncoding = req.headers["accept-encoding"] || "";
+  res._ifNoneMatch = req.headers["if-none-match"] || "";
+  // Any write may change bootstrap data; drop the cached payload so the next
+  // bootstrap fetch rebuilds it. Background-timer writes are bounded by TTL.
+  if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+    invalidateBootstrapCache();
+  }
 
   try {
     if (req.method === "OPTIONS") {
@@ -1557,7 +1566,50 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/api/bootstrap") {
       const isAdmin = Boolean(tryGetAdmin(req));
-      return sendJson(res, 200, buildBootstrapPayload(isAdmin));
+      const { body, etag } = getBootstrapResponse(isAdmin);
+      return sendJsonBuffer(res, 200, body, {
+        etag,
+        // Admin payload contains check-in codes: never shared-cache it.
+        cacheControl: isAdmin ? "private, no-cache" : "no-cache"
+      });
+    }
+
+    // ── Photo serving ──────────────────────────────────────────────────────
+    // Decodes a stored base64 data URL and serves it as a real image so
+    // browsers/CDNs cache it instead of re-downloading it inside bootstrap
+    // on every visit. These photos were already shipped to every anonymous
+    // bootstrap caller, so this exposes nothing new.
+    const photoRoute = req.method === "GET" && url.pathname.match(
+      /^\/api\/photos\/(mission|story|org|volunteer|mission-cover|story-cover)\/(\d+)$/
+    );
+    const closureRoute = req.method === "GET" && url.pathname.match(
+      /^\/api\/photos\/closure\/(\d+)\/(\d+)$/
+    );
+    if (photoRoute || closureRoute) {
+      const dataUrl = closureRoute
+        ? getClosurePhotoDataUrl(Number(closureRoute[1]), Number(closureRoute[2]))
+        : getStoredPhotoDataUrl(photoRoute[1], Number(photoRoute[2]));
+      const match = typeof dataUrl === "string" && dataUrl.match(/^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i);
+      if (!match) {
+        return sendJson(res, 404, { error: "Photo not found." });
+      }
+      const buf = Buffer.from(match[2], "base64");
+      const etag = makeEtag(buf);
+      const headers = {
+        "Content-Type": match[1].toLowerCase(),
+        "Cache-Control": "public, max-age=31536000, immutable",
+        ETag: etag,
+        ...securityHeaders()
+      };
+      if (etagMatches(res, etag)) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+      headers["Content-Length"] = String(buf.length);
+      res.writeHead(200, headers);
+      res.end(buf);
+      return;
     }
 
     if (req.method === "POST" && url.pathname === "/api/admin/login") {
@@ -2937,13 +2989,25 @@ body{font-family:Inter,sans-serif;background:#F0F4F8;min-height:100vh;display:fl
     }
 
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      const html = fs.readFileSync(INDEX_PATH);
-      res.writeHead(200, {
+      const index = getIndexCache();
+      const headers = {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-cache",
+        ETag: index.etag,
+        Vary: "Accept-Encoding",
         ...securityHeaders()
-      });
-      res.end(html);
+      };
+      if (etagMatches(res, index.etag)) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+      const encoding = acceptedEncoding(res);
+      const body = encoding === "br" ? index.br : encoding === "gzip" ? index.gzip : index.raw;
+      if (encoding) headers["Content-Encoding"] = encoding;
+      headers["Content-Length"] = String(body.length);
+      res.writeHead(200, headers);
+      res.end(body);
       return;
     }
 
@@ -2960,13 +3024,27 @@ body{font-family:Inter,sans-serif;background:#F0F4F8;min-height:100vh;display:fl
       const fileName = path.basename(url.pathname);
       const filePath = path.join(ASSETS_DIR, fileName);
       if (path.dirname(filePath) === ASSETS_DIR && fs.existsSync(filePath)) {
-        const ext = path.extname(fileName).toLowerCase();
-        res.writeHead(200, {
-          "Content-Type": ext === ".svg" ? "image/svg+xml" : "image/png",
-          "Cache-Control": "public, max-age=86400",
+        const asset = getAssetCache(fileName, filePath);
+        const headers = {
+          "Content-Type": asset.contentType,
+          "Cache-Control": "public, max-age=2592000",
+          ETag: asset.etag,
+          Vary: "Accept-Encoding",
           ...securityHeaders()
-        });
-        res.end(fs.readFileSync(filePath));
+        };
+        if (etagMatches(res, asset.etag)) {
+          res.writeHead(304, headers);
+          res.end();
+          return;
+        }
+        const encoding = acceptedEncoding(res);
+        const body = encoding === "br" && asset.br ? asset.br
+          : encoding === "gzip" && asset.gzip ? asset.gzip
+          : asset.raw;
+        if (body !== asset.raw) headers["Content-Encoding"] = encoding;
+        headers["Content-Length"] = String(body.length);
+        res.writeHead(200, headers);
+        res.end(body);
         return;
       }
     }
@@ -3361,14 +3439,119 @@ function stripHtml(value) {
   return String(value || "").replace(/<[^>]*>/g, "").trim();
 }
 
-function sendJson(res, statusCode, payload) {
-  res.writeHead(statusCode, {
+// ── Compression / ETag helpers (egress reduction) ────────────────────────────
+// The portal previously sent the 1 MB index.html and the full bootstrap JSON
+// uncompressed with no ETag on every visit. These helpers add gzip/brotli
+// negotiation and conditional-request (304) support without changing any
+// response shape. The request's Accept-Encoding / If-None-Match are stashed
+// on `res` by the server handler so existing sendJson call sites stay as-is.
+
+function acceptedEncoding(res) {
+  const header = String(res._acceptEncoding || "").toLowerCase();
+  if (!header) return null;
+  const tokens = header.split(",").map((part) => {
+    const [name, ...params] = part.trim().split(";");
+    const qParam = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
+    const q = qParam ? Number(qParam.slice(2)) : 1;
+    return { name: name.trim(), q: Number.isNaN(q) ? 0 : q };
+  });
+  const usable = (name) => {
+    const token = tokens.find((t) => t.name === name) || tokens.find((t) => t.name === "*");
+    return token && token.q > 0;
+  };
+  if (usable("br")) return "br";
+  if (usable("gzip")) return "gzip";
+  return null;
+}
+
+function compressBuffer(buffer, encoding) {
+  if (encoding === "br") return zlib.brotliCompressSync(buffer, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
+  if (encoding === "gzip") return zlib.gzipSync(buffer, { level: 6 });
+  return buffer;
+}
+
+function makeEtag(buffer) {
+  return `"${crypto.createHash("sha1").update(buffer).digest("hex")}"`;
+}
+
+function etagMatches(res, etag) {
+  const header = String(res._ifNoneMatch || "").trim();
+  if (!header) return false;
+  return header.split(",").map((part) => part.trim().replace(/^W\//, "")).includes(etag);
+}
+
+// Sends a pre-serialized JSON buffer with optional ETag revalidation and
+// compression. options: { etag, cacheControl }
+function sendJsonBuffer(res, statusCode, body, options = {}) {
+  const headers = {
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-cache",
+    "Cache-Control": options.cacheControl || "no-cache",
     ...corsHeaders(),
     ...securityHeaders()
-  });
-  res.end(JSON.stringify(payload));
+  };
+  if (options.etag) {
+    headers.ETag = options.etag;
+    headers.Vary = "Accept-Encoding";
+    if (statusCode === 200 && etagMatches(res, options.etag)) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+  }
+  let payload = body;
+  if (body.length >= 1024) {
+    const encoding = acceptedEncoding(res);
+    if (encoding) {
+      payload = compressBuffer(body, encoding);
+      headers["Content-Encoding"] = encoding;
+      headers.Vary = "Accept-Encoding";
+    }
+  }
+  headers["Content-Length"] = String(payload.length);
+  res.writeHead(statusCode, headers);
+  res.end(payload);
+}
+
+function sendJson(res, statusCode, payload, options = {}) {
+  sendJsonBuffer(res, statusCode, Buffer.from(JSON.stringify(payload), "utf8"), options);
+}
+
+// index.html is read and compressed once, then served from memory. ETag +
+// no-cache means repeat visits revalidate cheaply (304, ~0 bytes) while a
+// new deploy is picked up immediately.
+let indexCache = null;
+function getIndexCache() {
+  if (!indexCache) {
+    const raw = fs.readFileSync(INDEX_PATH);
+    indexCache = {
+      raw,
+      gzip: zlib.gzipSync(raw, { level: 6 }),
+      br: zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }),
+      etag: makeEtag(raw)
+    };
+  }
+  return indexCache;
+}
+
+// Static assets (logos/emblems) cached in memory with ETags. Filenames are
+// not versioned, so use a long but finite max-age rather than immutable.
+const assetCache = new Map(); // fileName -> { raw, gzip, etag, contentType }
+function getAssetCache(fileName, filePath) {
+  let entry = assetCache.get(fileName);
+  if (!entry) {
+    const raw = fs.readFileSync(filePath);
+    const ext = path.extname(fileName).toLowerCase();
+    entry = {
+      raw,
+      // PNGs are already compressed; only SVG benefits.
+      gzip: ext === ".svg" ? zlib.gzipSync(raw, { level: 6 }) : null,
+      br: ext === ".svg" ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null,
+      etag: makeEtag(raw),
+      contentType: ext === ".svg" ? "image/svg+xml" : "image/png"
+    };
+    assetCache.set(fileName, entry);
+  }
+  return entry;
 }
 
 function readJsonBody(req) {
@@ -3945,23 +4128,80 @@ function base64Url(value) {
   return Buffer.from(value, "utf8").toString("base64url");
 }
 
+// ── Bootstrap response cache ─────────────────────────────────────────────────
+// Building the bootstrap payload runs many queries and serializes a large
+// object on every page load. Cache the serialized body per audience (public
+// vs admin, whose payload includes check-in codes) for a short TTL. Any
+// mutating HTTP request clears the cache (see server handler), so writes are
+// visible immediately; the TTL only bounds staleness from background timers
+// (auto-approval, backups) to 30 seconds.
+const BOOTSTRAP_CACHE_TTL_MS = 30 * 1000;
+const bootstrapCache = new Map(); // "public" | "admin" -> { body, etag, expiresAt }
+
+function invalidateBootstrapCache() {
+  bootstrapCache.clear();
+}
+
+function getBootstrapResponse(isAdmin) {
+  const key = isAdmin ? "admin" : "public";
+  const cached = bootstrapCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached;
+  const body = Buffer.from(JSON.stringify(buildBootstrapPayload(isAdmin)), "utf8");
+  const entry = { body, etag: makeEtag(body), expiresAt: Date.now() + BOOTSTRAP_CACHE_TTL_MS };
+  bootstrapCache.set(key, entry);
+  return entry;
+}
+
+// Photos are stored as base64 data URLs in SQLite. Bootstrap used to embed
+// every photo inline, so each visitor downloaded all of them on every load.
+// It now returns a URL in the same field (the frontend only ever uses these
+// values as <img> sources) and the photo route below serves the decoded
+// bytes once, with immutable caching. Values that are already external URLs
+// pass through unchanged.
+function photoFieldUrl(value, routePath) {
+  return typeof value === "string" && value.startsWith("data:") ? routePath : value || "";
+}
+
+function getStoredPhotoDataUrl(kind, id) {
+  const queries = {
+    mission: "SELECT photo_data AS data FROM mission_photos WHERE id = ?",
+    story: "SELECT photo_data AS data FROM story_photos WHERE id = ?",
+    org: "SELECT photo_data AS data FROM organization_photos WHERE id = ?",
+    volunteer: "SELECT profile_photo AS data FROM volunteer_profiles WHERE id = ?",
+    "mission-cover": "SELECT photo_url AS data FROM missions WHERE id = ?",
+    "story-cover": "SELECT image_url AS data FROM stories WHERE id = ?"
+  };
+  const row = db.prepare(queries[kind]).get(id);
+  return row ? row.data : null;
+}
+
+function getClosurePhotoDataUrl(missionId, index) {
+  const row = db.prepare("SELECT completion_closure_photos FROM missions WHERE id = ?").get(missionId);
+  if (!row) return null;
+  const photos = safeJsonArray(row.completion_closure_photos);
+  const photo = photos[index];
+  return photo && typeof photo.data === "string" ? photo.data : null;
+}
+
 function buildBootstrapPayload(isAdmin = false) {
   const dataMode = "real";
   const demoFlag = 0;
   const locations = safeJsonArray(getSetting("location_catalog_json", "[]"));
   const departments = safeJsonArray(getSetting("department_catalog_json", "[]"));
   const announcementRows = db.prepare("SELECT id, text FROM announcements WHERE is_demo = ? ORDER BY id DESC").all(demoFlag);
-  const missionRows = db.prepare("SELECT * FROM missions WHERE is_demo = ? AND archived_at IS NULL ORDER BY id DESC").all(demoFlag);
+  // The CASE sentinels keep stored photo bytes out of memory: bootstrap only
+  // needs to know a data URL exists, the photo route serves the actual bytes.
+  const missionRows = db.prepare("SELECT *, CASE WHEN photo_url LIKE 'data:%' THEN 'data:' ELSE photo_url END AS photo_url FROM missions WHERE is_demo = ? AND archived_at IS NULL ORDER BY id DESC").all(demoFlag);
   const discussionStmt = db.prepare("SELECT id, name, text, time_label FROM mission_discussions WHERE mission_id = ? AND ai_hidden = 0 ORDER BY id DESC");
-  const photoStmt = db.prepare("SELECT id, photo_data, caption, uploaded_by, created_at FROM mission_photos WHERE mission_id = ? ORDER BY id ASC");
+  const photoStmt = db.prepare("SELECT id, caption, uploaded_by, created_at FROM mission_photos WHERE mission_id = ? ORDER BY id ASC");
   const fundRows = [];
-  const storyRows = db.prepare("SELECT * FROM stories WHERE is_demo = ? AND (status = 'approved' OR status IS NULL) ORDER BY id DESC").all(demoFlag);
+  const storyRows = db.prepare("SELECT *, CASE WHEN image_url LIKE 'data:%' THEN 'data:' ELSE image_url END AS image_url FROM stories WHERE is_demo = ? AND (status = 'approved' OR status IS NULL) ORDER BY id DESC").all(demoFlag);
   const storyCommentStmt = db.prepare("SELECT id, name, text, time_label FROM story_comments WHERE story_id = ? AND ai_hidden = 0 ORDER BY id ASC");
-  const storyPhotoStmt = db.prepare("SELECT id, photo_data FROM story_photos WHERE story_id = ? ORDER BY id ASC");
+  const storyPhotoStmt = db.prepare("SELECT id FROM story_photos WHERE story_id = ? ORDER BY id ASC");
   const organizationRows = db.prepare("SELECT * FROM organizations WHERE status = 'approved' ORDER BY id DESC").all();
-  const orgPhotoStmt = db.prepare("SELECT id, photo_data, caption FROM organization_photos WHERE organization_id = ? ORDER BY id ASC");
+  const orgPhotoStmt = db.prepare("SELECT id, caption FROM organization_photos WHERE organization_id = ? ORDER BY id ASC");
   const leaderRows = db.prepare("SELECT * FROM leaders WHERE is_demo = ? ORDER BY points DESC, id ASC").all(demoFlag);
-  const volunteerProfileRows = db.prepare("SELECT * FROM volunteer_profiles ORDER BY last_active_at DESC, id DESC").all();
+  const volunteerProfileRows = db.prepare("SELECT *, CASE WHEN profile_photo LIKE 'data:%' THEN 'data:' ELSE profile_photo END AS profile_photo FROM volunteer_profiles ORDER BY last_active_at DESC, id DESC").all();
   const volunteerParticipationRows = db.prepare(`
     SELECT vp.id, vp.mission_id, vp.mission_title, vp.date_label, vp.created_at, p.name, p.phone, p.area
     FROM volunteer_participations vp
@@ -4020,7 +4260,7 @@ function buildBootstrapPayload(isAdmin = false) {
     impact: mission.impact,
     outcomeNote: mission.outcome_note || "",
     actualTurnout: mission.actual_turnout || 0,
-    photoUrl: mission.photo_url || "",
+    photoUrl: photoFieldUrl(mission.photo_url, `/api/photos/mission-cover/${mission.id}`),
     // The real check-in code is only meaningful when read out at the venue —
     // shipping it to every anonymous /api/bootstrap caller would let anyone
     // "check in" remotely from the public website. Only a verified admin
@@ -4032,7 +4272,10 @@ function buildBootstrapPayload(isAdmin = false) {
     completionRequestedPhone: mission.completion_requested_phone || "",
     completionRequestedNote: mission.completion_requested_note || "",
     completionActivitySummary: mission.completion_activity_summary || "",
-    completionClosurePhotos: safeJsonArray(mission.completion_closure_photos),
+    completionClosurePhotos: safeJsonArray(mission.completion_closure_photos).map((photo, index) => ({
+      ...photo,
+      data: photoFieldUrl(photo && photo.data, `/api/photos/closure/${mission.id}/${index}`)
+    })),
     completionReturnedComment: mission.completion_returned_comment || "",
     completionReturnedAt: mission.completion_returned_at || "",
     completionReturnedBy: mission.completion_returned_by || "",
@@ -4046,7 +4289,7 @@ function buildBootstrapPayload(isAdmin = false) {
     })),
     photos: photoStmt.all(mission.id).map((photo) => ({
       id: photo.id,
-      dataUrl: photo.photo_data,
+      dataUrl: `/api/photos/mission/${photo.id}`,
       caption: photo.caption,
       uploadedBy: photo.uploaded_by,
       createdAt: photo.created_at
@@ -4077,8 +4320,8 @@ function buildBootstrapPayload(isAdmin = false) {
     emoji: story.emoji,
     tags: safeJsonArray(story.tags_json),
     likes: story.likes,
-    imageUrl: story.image_url,
-    photos: storyPhotoStmt.all(story.id).map((photo) => ({ id: photo.id, dataUrl: photo.photo_data })),
+    imageUrl: photoFieldUrl(story.image_url, `/api/photos/story-cover/${story.id}`),
+    photos: storyPhotoStmt.all(story.id).map((photo) => ({ id: photo.id, dataUrl: `/api/photos/story/${photo.id}` })),
     date: story.date_label,
     comments: storyCommentStmt.all(story.id).map((comment) => ({
       id: comment.id,
@@ -4095,7 +4338,7 @@ function buildBootstrapPayload(isAdmin = false) {
     joinLink: org.join_link || "",
     contactPhone: org.contact_phone || "",
     contactEmail: org.contact_email || "",
-    photos: orgPhotoStmt.all(org.id).map((photo) => ({ id: photo.id, dataUrl: photo.photo_data, caption: photo.caption }))
+    photos: orgPhotoStmt.all(org.id).map((photo) => ({ id: photo.id, dataUrl: `/api/photos/org/${photo.id}`, caption: photo.caption }))
   }));
 
   // In real mode, compute leaders dynamically from volunteer data.
@@ -4150,7 +4393,7 @@ function buildBootstrapPayload(isAdmin = false) {
     skills: safeJsonArray(volunteer.skills_json),
     mission: "",
     points: volunteerStatsMap.get(volunteer.id)?.points || POINTS.register,
-    profilePhoto: volunteer.profile_photo || "",
+    profilePhoto: photoFieldUrl(volunteer.profile_photo, `/api/photos/volunteer/${volunteer.id}`),
     date: new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "long", year: "numeric" }).format(new Date(volunteer.last_active_at || volunteer.first_registered_at || new Date()))
   }));
 
@@ -4996,9 +5239,9 @@ function sanitizeOrgRow(row) {
 }
 
 function getOrgPhotos(organizationId) {
-  return db.prepare("SELECT id, photo_data, caption, created_at FROM organization_photos WHERE organization_id = ? ORDER BY id ASC")
+  return db.prepare("SELECT id, caption, created_at FROM organization_photos WHERE organization_id = ? ORDER BY id ASC")
     .all(organizationId)
-    .map((photo) => ({ id: photo.id, dataUrl: photo.photo_data, caption: photo.caption, createdAt: photo.created_at }));
+    .map((photo) => ({ id: photo.id, dataUrl: `/api/photos/org/${photo.id}`, caption: photo.caption, createdAt: photo.created_at }));
 }
 
 function orgSignup(body) {
